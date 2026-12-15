@@ -36,6 +36,11 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
 - T6: M5a compositor CPU real en Windows. Linked S1. Status: done.
   - El stub compone capas de verdad: fuentes Color, frames (pantalla/ventana/cámara/vídeo/web) con `contain` + recorte `Crop::uv`, imagen de disco decodificada (png/jpeg) y máscara de persona por alfa; transiciones fundido cruzado; salida NV12 BT.709 para el encoder y preview escalado. Texto, cuentas atrás, chat, alertas, navegador WebView2 y efectos de forma/borde/sombra quedan para M5b (raster/GPU).
   - Verificado en Windows: `--selftest --display` graba un MP4 cuyo frame (extraído con ffmpeg) muestra fondo azul + barra roja de las fuentes Color del selftest y la pantalla capturada real insertada centrada con contain; RTMP en Live a ~1.4 Mbps (contenido real vs 236 kbps del gradiente).
+- T7: M5b texto CPU + captura de ventana Graphics Capture. Linked S1. Status: done.
+  - Texto: raster con ab_glyph sobre Segoe UI (fallback Arial/DejaVu), envuelto por palabras y centrado en la caja de la fuente; fuentes Text y Countdown (con peso). Sin kerning en esta fase.
+  - Ventana: enumeración EnumWindows (título/app/tamaño, registro índice→HWND en el proceso) y sesión Graphics Capture (`IGraphicsCaptureItemInterop::CreateForWindow`, frame pool FreeThreaded, handler FrameArrived) reutilizando la copia a CPU de la duplicación. El dispositivo WinRT se obtiene con `CreateDirect3D11DeviceFromDXGIDevice` (cast directo a IDirect3DDevice = E_NOINTERFACE).
+  - Verificado en Windows: `--list` enumera las ventanas reales (Brave, Terminal…); `--selftest --window 1` captura la Terminal y el frame extraído del MP4 muestra fondo+barra+texto «Midulive selftest» con la terminal capturada centrada; fuente Ok, RTMP Live ~1.1 Mbps.
+  - Pendiente M5c: chat/alertas/navegador WebView2, efectos forma/borde/sombra, cursor en duplicación, HEVC real, compositor GPU.
 
 ## Log
 

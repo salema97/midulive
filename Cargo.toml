@@ -16,6 +16,7 @@ dirs = "7.0.0"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ab_glyph = "0.2"
 log = "0.4.35"
 parking_lot = "0.13.0"
 smallvec = "1"

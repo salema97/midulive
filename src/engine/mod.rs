@@ -214,7 +214,10 @@ pub mod devices {
                 .into_iter()
                 .map(|d| DisplayInfo { id: d.id, uuid: d.id.to_string(), width: d.width, height: d.height })
                 .collect(),
-            windows: Vec::new(),
+            windows: platform::capture::list_windows()
+                .into_iter()
+                .map(|w| WindowInfo { id: w.id, title: w.title, app: w.app, width: w.width, height: w.height })
+                .collect(),
         }
     }
 
@@ -312,7 +315,7 @@ pub mod devices {
                         super::capture::DisplayRef::Id(id) => *id,
                         super::capture::DisplayRef::Uuid(uuid) => uuid.parse().unwrap_or(0),
                     };
-                    if let Some(slot) = slot {
+                    if let Some(slot) = slot.clone() {
                         let cancelled = Arc::new(AtomicBool::new(false));
                         let flag = cancelled.clone();
                         let thread = std::thread::Builder::new().name("midulive-dxgi-capture".into()).spawn(move || {
@@ -377,8 +380,37 @@ pub mod devices {
                     });
                     return Self { cancelled, thread: thread.ok() };
                 }
-                if matches!(target, ScreenTarget::Window(_)) {
-                    log::warn!("La captura de ventana en Windows llega con Graphics Capture (M3b); esta fuente no capturará nada");
+                if let ScreenTarget::Window(window_id) = &target
+                    && let Some(slot) = slot.clone()
+                {
+                    let window_id = *window_id;
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let flag = cancelled.clone();
+                    let thread = std::thread::Builder::new().name("midulive-graphics-capture".into()).spawn(move || {
+                        match platform::capture::WindowCapture::new(window_id) {
+                            Ok(mut capture) => {
+                                let mut first = true;
+                                while !flag.load(Ordering::Relaxed) {
+                                    match capture.next_frame(100) {
+                                        Ok(Some(frame)) => {
+                                            if first {
+                                                log::info!("Captura de ventana Graphics Capture en marcha: {window_id}");
+                                                first = false;
+                                            }
+                                            slot.publish(frame);
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            log::warn!("Captura de ventana detenida: {e}");
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => log::warn!("No se pudo abrir la captura de la ventana {window_id}: {e}"),
+                        }
+                    });
+                    return Self { cancelled, thread: thread.ok() };
                 }
                 Self { cancelled: Arc::new(AtomicBool::new(true)), thread: None }
             }
@@ -533,6 +565,7 @@ pub mod compositor {
     enum CpuContent {
         Color(u32),
         Frame(PixelBuffer),
+        Text { text: String, size: f32, rgb: u32, bold: bool },
     }
 
     /// Capa ya resuelta en CPU: contenido + rectángulo destino en el lienzo.
@@ -734,6 +767,31 @@ pub mod compositor {
                             person: sampled.person.filter(|_| source.effects.remove_background),
                         })
                     }
+                    SourceKind::Text { text, size, rgb } => Some(Layer {
+                        content: CpuContent::Text { text: text.clone(), size: *size, rgb: *rgb, bold: false },
+                        x: rect.0,
+                        y: rect.1,
+                        w: rect.2,
+                        h: rect.3,
+                        opacity: source.opacity,
+                        region: [0.0, 0.0, 1.0, 1.0],
+                        person: None,
+                    }),
+                    SourceKind::Countdown(countdown) => Some(Layer {
+                        content: CpuContent::Text {
+                            text: countdown.layout_texts().join("\n"),
+                            size: countdown.style.size,
+                            rgb: countdown.style.rgb,
+                            bold: matches!(countdown.style.weight, crate::config::CountdownWeight::Bold | crate::config::CountdownWeight::Black),
+                        },
+                        x: rect.0,
+                        y: rect.1,
+                        w: rect.2,
+                        h: rect.3,
+                        opacity: source.opacity,
+                        region: [0.0, 0.0, 1.0, 1.0],
+                        person: None,
+                    }),
                     _ => None,
                 };
                 if let Some(layer) = layer {
@@ -816,6 +874,9 @@ pub mod compositor {
                             bgra[i + 2] = (r * global_alpha + bgra[i + 2] as f32 * (1.0 - global_alpha)).round().clamp(0.0, 255.0) as u8;
                         }
                     }
+                }
+                CpuContent::Text { text, size, rgb, bold } => {
+                    draw_text_into(bgra, cw, ch, layer.x, layer.y, layer.w, layer.h, text, *size, *rgb, *bold, global_alpha);
                 }
                 CpuContent::Frame(frame) => {
                     let Some(lock) = frame.lock_read() else { return };
@@ -1030,6 +1091,108 @@ pub mod compositor {
 
         pub fn needs_alert_variant(&self, _twitch_only: bool) -> bool {
             false
+        }
+    }
+
+    /// Fuente del sistema para el texto CPU: Segoe UI en Windows (con
+    /// negrita si se pide), DejaVu/Arial de respaldo. Sin raster de
+    /// CoreGraphics en Windows: ab_glyph pinta la cobertura glifo a glifo.
+    fn system_font(bold: bool) -> Option<&'static ab_glyph::FontArc> {
+        use std::sync::OnceLock;
+        static REGULAR: OnceLock<Option<ab_glyph::FontArc>> = OnceLock::new();
+        static BOLD: OnceLock<Option<ab_glyph::FontArc>> = OnceLock::new();
+        let load = |paths: &[&str]| -> Option<ab_glyph::FontArc> {
+            paths.iter().find_map(|path| {
+                let bytes = std::fs::read(path).ok()?;
+                ab_glyph::FontArc::try_from_vec(bytes).ok()
+            })
+        };
+        let cell = if bold { &BOLD } else { &REGULAR };
+        cell.get_or_init(|| {
+            load(&[
+                if bold { r"C:\Windows\Fonts\segoeuib.ttf" } else { r"C:\Windows\Fonts\segoeui.ttf" },
+                r"C:\Windows\Fonts\arialbd.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ])
+            .or_else(|| load(&[r"C:\Windows\Fonts\segoeui.ttf"]))
+        })
+        .as_ref()
+    }
+
+    fn draw_text_into(
+        bgra: &mut [u8],
+        cw: usize,
+        ch: usize,
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        text: &str,
+        size: f32,
+        rgb: u32,
+        bold: bool,
+        alpha: f32,
+    ) {
+        use ab_glyph::{Font as _, PxScale, ScaleFont as _};
+        let Some(font) = system_font(bold) else { return };
+        let scale = PxScale::from(size.max(4.0));
+        let scaled = font.as_scaled(scale);
+        let measure = |line: &str| -> f32 {
+            line.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum()
+        };
+        // Envolver por palabras al ancho de la caja.
+        let mut lines: Vec<String> = Vec::new();
+        for paragraph in text.split('\n') {
+            let mut current = String::new();
+            for word in paragraph.split_whitespace() {
+                let candidate = if current.is_empty() { word.to_string() } else { format!("{current} {word}") };
+                if measure(&candidate) <= rw.max(1.0) || current.is_empty() {
+                    current = candidate;
+                } else {
+                    lines.push(std::mem::take(&mut current));
+                    current = word.to_string();
+                }
+            }
+            lines.push(current);
+        }
+        let line_height = size * 1.25;
+        let block_top = ry + ((rh - lines.len() as f32 * line_height) / 2.0).max(0.0);
+        let (r, g, b) = (
+            ((rgb >> 16) & 0xFF) as f32,
+            ((rgb >> 8) & 0xFF) as f32,
+            (rgb & 0xFF) as f32,
+        );
+        for (index, line) in lines.iter().enumerate() {
+            let line_width = measure(line);
+            let mut pen_x = rx + ((rw - line_width) / 2.0).max(0.0);
+            let baseline = block_top + index as f32 * line_height + size * 0.9;
+            for chr in line.chars() {
+                let glyph = scaled.outline_glyph(ab_glyph::Glyph { id: font.glyph_id(chr), scale: scale.into(), position: ab_glyph::point(0.0, 0.0) });
+                if let Some(outline) = glyph {
+                    let bounds = outline.px_bounds();
+                    let mut coverage: Vec<(u32, u32, f32)> = Vec::new();
+                    outline.draw(|gx, gy, cov| coverage.push((gx, gy, cov)));
+                    for (gx, gy, cov) in coverage {
+                        let px = pen_x + bounds.min.x + gx as f32;
+                        let py = baseline + bounds.min.y + gy as f32;
+                        let (ix, iy) = (px.round() as i32, py.round() as i32);
+                        if ix < 0 || iy < 0 || ix as usize >= cw || iy as usize >= ch {
+                            continue;
+                        }
+                        let a = alpha * cov;
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let i = (iy as usize * cw + ix as usize) * 4;
+                        bgra[i] = (b * a + bgra[i] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                        bgra[i + 1] = (g * a + bgra[i + 1] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                        bgra[i + 2] = (r * a + bgra[i + 2] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                pen_x += scaled.h_advance(font.glyph_id(chr));
+            }
         }
     }
 

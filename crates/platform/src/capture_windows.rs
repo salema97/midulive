@@ -694,3 +694,272 @@ mod wasapi {
         }
     }
 }
+
+/// Ventana con Graphics Capture (solo Windows): enumeración de ventanas
+/// top-level y captura por `Direct3D11CaptureFramePool`, reutilizando la
+/// copia a CPU de la duplicación DXGI. Los ids del engine son índices de
+/// enumeración estables en el proceso (registro id→HWND), porque un HWND
+/// no cabe en el `u32` de `WindowInfo`/`SourceKind::Window`.
+#[cfg(windows)]
+pub use win::{WindowCapture, WindowDesc, list_windows};
+
+#[cfg(windows)]
+mod win {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::core::BOOL;
+    use windows::Graphics::Capture::Direct3D11CaptureFramePool;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::IDXGIResource;
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::RoInitialize;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::{GUID, IInspectable, Interface};
+
+    pub struct WindowDesc {
+        pub id: u32,
+        pub title: String,
+        pub app: String,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    fn registry() -> &'static Mutex<HashMap<u32, usize>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    struct CollectCtx {
+        out: Vec<(usize, String, String, u32, u32)>,
+    }
+
+    pub fn list_windows() -> Vec<WindowDesc> {
+        // SAFETY: EnumWindows recorre las ventanas top-level del escritorio
+        // en este hilo; el contexto viaja por LPARAM y vive hasta que vuelve.
+        unsafe {
+            let mut ctx = CollectCtx { out: Vec::new() };
+
+            unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                // SAFETY: el callback lo invoca EnumWindows con el contexto
+                // que le pasamos, válido durante la enumeración en este hilo.
+                unsafe {
+                let ctx = &mut *(lparam.0 as *mut CollectCtx);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_err() {
+                    return BOOL(1);
+                }
+                let (w, h) = ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32);
+                if w < 80 || h < 80 {
+                    return BOOL(1);
+                }
+                let len = GetWindowTextLengthW(hwnd);
+                if len <= 0 {
+                    return BOOL(1);
+                }
+                let mut title = vec![0u16; len as usize + 1];
+                let copied = GetWindowTextW(hwnd, &mut title);
+                if copied <= 0 {
+                    return BOOL(1);
+                }
+                title.truncate(copied as usize);
+                let title = String::from_utf16_lossy(&title);
+                let mut app = String::new();
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0
+                    && let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                {
+                    let mut buf = vec![0u16; 512];
+                    let mut size = buf.len() as u32;
+                    if QueryFullProcessImageNameW(process, windows::Win32::System::Threading::PROCESS_NAME_FORMAT(0), windows::core::PWSTR(buf.as_mut_ptr()), &mut size).is_ok() {
+                        buf.truncate(size as usize);
+                        app = String::from_utf16_lossy(&buf)
+                            .rsplit(['\\', '/'])
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                    let _ = windows::Win32::Foundation::CloseHandle(process);
+                }
+                ctx.out.push((hwnd.0 as usize, title, app, w, h));
+                BOOL(1)
+                }
+            }
+
+            let mut ctx = ctx;
+            let _ = EnumWindows(Some(collect), LPARAM(&mut ctx as *mut CollectCtx as isize));
+            let mut reg = registry().lock().expect("window registry poisoned");
+            reg.clear();
+            ctx.out
+                .into_iter()
+                .enumerate()
+                .map(|(index, (hwnd, title, app, width, height))| {
+                    let id = index as u32;
+                    reg.insert(id, hwnd);
+                    WindowDesc { id, title, app, width, height }
+                })
+                .collect()
+        }
+    }
+
+    fn hwnd_for(id: u32) -> Option<usize> {
+        if let Some(hwnd) = registry().lock().ok().and_then(|reg| reg.get(&id).copied()) {
+            return Some(hwnd);
+        }
+        let _ = list_windows();
+        registry().lock().ok().and_then(|reg| reg.get(&id).copied())
+    }
+
+    /// Copia una textura D3D11 ya creada (duplicación o Graphics Capture) a
+    /// un `PixelBuffer` BGRA en CPU vía textura staging reutilizable.
+    pub(crate) fn texture_to_bgra(
+        context: &ID3D11DeviceContext,
+        staging: &mut Option<ID3D11Texture2D>,
+        texture: &IDXGIResource,
+    ) -> Result<crate::cv::PixelBuffer, String> {
+        // SAFETY: copia GPU→staging y lectura mapeada acotada al tamaño de
+        // la textura; el mapeo se deshace antes de soltar el guardián.
+        unsafe {
+            let texture: ID3D11Texture2D = texture.cast().map_err(|e| format!("frame texture: {e}"))?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            if staging.is_none() {
+                let device = context.GetDevice().map_err(|e| format!("GetDevice: {e}"))?;
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: desc.Format,
+                    SampleDesc: desc.SampleDesc,
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut tex))
+                    .map_err(|e| format!("staging texture: {e}"))?;
+                *staging = tex;
+            }
+            let staging = staging.as_ref().expect("staging just created");
+            context.CopyResource(staging, &texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging: {e}"))?;
+            let pool = crate::cv::BufferPool::new(desc.Width, desc.Height, crate::cv::FORMAT_BGRA, crate::cv::ColorMatrix::Bt709)
+                .ok_or("cannot allocate BGRA frame")?;
+            let mut frame = pool.next_mut().ok_or("cannot allocate BGRA frame")?;
+            let copied = (|| {
+                let mut lock = frame.lock()?;
+                let plane = lock.plane_mut(0)?;
+                let row_bytes = (desc.Width as usize * 4).min(plane.stride);
+                for y in 0..desc.Height as usize {
+                    let src = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
+                    let dst = &mut plane.data[y * plane.stride..y * plane.stride + row_bytes];
+                    std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), row_bytes);
+                }
+                Some(())
+            })();
+            context.Unmap(staging, 0);
+            match copied {
+                Some(()) => Ok(frame.into_shared()),
+                None => Err("BGRA frame plane unavailable".to_string()),
+            }
+        }
+    }
+
+    pub struct WindowCapture {
+        rx: mpsc::Receiver<crate::cv::PixelBuffer>,
+        _pool: Direct3D11CaptureFramePool,
+        _session: windows::Graphics::Capture::GraphicsCaptureSession,
+        token: i64,
+    }
+
+    impl WindowCapture {
+        pub fn new(window_id: u32) -> Result<Self, String> {
+            let hwnd_usize = hwnd_for(window_id).ok_or_else(|| format!("window {window_id} not found"))?;
+            // SAFETY: sesión WinRT en este hilo; el handler de FrameArrived
+            // recibe clones COM (dispositivo) y comparte solo el canal.
+            unsafe {
+                let _ = RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                let mut feature = windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL::default();
+                D3D11CreateDevice(
+                    None,
+                    windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[
+                        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_1,
+                        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+                        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_1,
+                    ]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    Some(&mut feature),
+                    Some(&mut context),
+                )
+                .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+                let device = device.ok_or("D3D11CreateDevice returned no device")?;
+                let context = context.ok_or("D3D11CreateDevice returned no context")?;
+                let interop: IGraphicsCaptureItemInterop =
+                    windows::core::factory::<windows::Graphics::Capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                        .map_err(|e| format!("capture interop factory: {e}"))?;
+                let item: windows::Graphics::Capture::GraphicsCaptureItem = interop
+                    .CreateForWindow(HWND(hwnd_usize as *mut core::ffi::c_void))
+                    .map_err(|e| format!("CreateForWindow: {e}"))?;
+                let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice =
+                    device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
+                let dxdevice: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice =
+                    windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                        .and_then(|inspectable| inspectable.cast::<windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>())
+                        .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?;
+                let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &dxdevice,
+                    windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    item.Size().map_err(|e| format!("capture item size: {e}"))?,
+                )
+                .map_err(|e| format!("CreateFreeThreaded frame pool: {e}"))?;
+                let session = pool.CreateCaptureSession(&item).map_err(|e| format!("CreateCaptureSession: {e}"))?;
+                let (tx, rx) = mpsc::channel::<crate::cv::PixelBuffer>();
+                let staging: Arc<Mutex<Option<ID3D11Texture2D>>> = Arc::new(Mutex::new(None));
+                let handler = windows::Foundation::TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new({
+                    let device = device.clone();
+                    move |pool, _args| {
+                        let Ok(frame) = pool.as_ref().expect("frame pool").TryGetNextFrame() else { return Ok(()) };
+                        let Ok(surface) = frame.Surface() else { return Ok(()) };
+                        let Ok(access) = surface.cast::<windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess>() else { return Ok(()) };
+                        let Ok(tex) = access.GetInterface::<IDXGIResource>() else { return Ok(()) };
+                        let Ok(context) = device.GetImmediateContext() else { return Ok(()) };
+                        let mut staging = staging.lock().expect("staging poisoned");
+                        if let Ok(pixels) = texture_to_bgra(&context, &mut staging, &tex) {
+                            let _ = tx.send(pixels);
+                        }
+                        Ok(())
+                    }
+                });
+                let token = pool.FrameArrived(&handler).map_err(|e| format!("FrameArrived handler: {e}"))?;
+                session.StartCapture().map_err(|e| format!("StartCapture: {e}"))?;
+                Ok(Self { rx, _pool: pool, _session: session, token })
+            }
+        }
+
+        pub fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<crate::cv::PixelBuffer>, String> {
+            match self.rx.recv_timeout(std::time::Duration::from_millis(timeout_ms as u64)) {
+                Ok(frame) => Ok(Some(frame)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err("window capture handler disconnected".to_string()),
+            }
+        }
+    }
+}
