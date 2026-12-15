@@ -2220,6 +2220,78 @@ fn canvas_rects(container: Bounds<Pixels>, canvases: &[(Canvas, (u32, u32))]) ->
 }
 
 /// Nombre del lienzo encima de él; el que se edita, resaltado y con un punto de acento.
+#[cfg(windows)]
+use std::sync::Arc;
+
+/// Preview en Windows: el renderer D3D11 de GPUI no implementa superficies
+/// externas (`draw_surfaces` vacío en 0.3.12), así que el frame se pinta
+/// como imagen del atlas (conversión NV12/BGRA→BGRA en CPU por frame).
+/// Es la vía funcional de M4; la superficie GPU compartida es M5.
+#[cfg(windows)]
+fn preview_render_image(frame: &crate::engine::sys::PixelBuffer) -> Option<Arc<RenderImage>> {
+    let (w, h) = (frame.width(), frame.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut bgra = vec![0u8; w * h * 4];
+    let lock = frame.lock_read()?;
+    if frame.is_planar() {
+        let y_plane = lock.plane(0)?;
+        let uv_plane = lock.plane(1)?;
+        let bt709 = !frame.is_bt601();
+        for y in 0..h {
+            for x in 0..w {
+                let lum = *y_plane.data.get(y * y_plane.stride + x)?;
+                let uv_i = (y / 2) * uv_plane.stride + (x & !1);
+                let (u, v) = (
+                    uv_plane.data.get(uv_i).copied().unwrap_or(128) as f32 - 128.0,
+                    uv_plane.data.get(uv_i + 1).copied().unwrap_or(128) as f32 - 128.0,
+                );
+                let c = lum as f32 - 16.0;
+                let (r, g, b) = if bt709 {
+                    (1.164 * c + 1.793 * v, 1.164 * c - 0.533 * v - 0.213 * u, 1.164 * c + 2.115 * u)
+                } else {
+                    (1.164 * c + 1.596 * v, 1.164 * c - 0.813 * v - 0.391 * u, 1.164 * c + 2.018 * u)
+                };
+                let i = (y * w + x) * 4;
+                bgra[i] = b.round().clamp(0.0, 255.0) as u8;
+                bgra[i + 1] = g.round().clamp(0.0, 255.0) as u8;
+                bgra[i + 2] = r.round().clamp(0.0, 255.0) as u8;
+                bgra[i + 3] = 255;
+            }
+        }
+    } else {
+        let plane = lock.plane(0)?;
+        for y in 0..h {
+            let src = &plane.data[y * plane.stride..];
+            let dst = &mut bgra[y * w * 4..(y + 1) * w * 4];
+            let n = (w * 4).min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+    }
+    // El buffer de GPUI guarda BGRA (así decodifica sus propias imágenes):
+    // estos bytes ya van en ese orden aunque el tipo se llame RgbaImage.
+    let buffer = image::RgbaImage::from_raw(w as u32, h as u32, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)])))
+}
+
+/// Imágenes del preview de los últimos frames: el atlas no debe acumular
+/// una entrada por frame; se suelta la más antigua al pasar de 8 (siempre
+/// de frames ya pasados, nunca del que se está pintando).
+#[cfg(windows)]
+thread_local! {
+    static PREVIEW_IMAGES: std::cell::RefCell<Vec<Arc<RenderImage>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+fn track_preview_image(image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+    PREVIEW_IMAGES.with(|cell| {
+        let mut images = cell.borrow_mut();
+        images.push(image);
+        (images.len() > 8).then(|| images.remove(0))
+    })
+}
+
 fn paint_canvas_label(
     canvas: Canvas,
     rect: Bounds<Pixels>,
@@ -2522,7 +2594,21 @@ impl Render for PreviewView {
                                         // con el renderer D3D11 (M4) y aquí no pinta.
                                         #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
-                                        #[cfg(not(target_os = "macos"))]
+                                        #[cfg(windows)]
+                                        if let Some(image) = preview_render_image(frame) {
+                                            let _ = window.paint_image(
+                                                *rect,
+                                                *rect,
+                                                Corners::all(px(0.)),
+                                                image.clone(),
+                                                0,
+                                                false,
+                                            );
+                                            if let Some(old) = track_preview_image(image) {
+                                                let _ = window.drop_image(old);
+                                            }
+                                        }
+                                        #[cfg(not(any(target_os = "macos", windows)))]
                                         let _ = frame;
                                     }
                                 }

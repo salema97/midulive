@@ -29,6 +29,10 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
   - `platform::capture` (Windows): enumeración DXGI de salidas (`list_displays`) y `DesktopCapture` (Desktop Duplication → staging → `PixelBuffer` BGRA en CPU). El hilo vive en el engine (`devices::ScreenCapture`): publica en el `FrameSlot`, respeta cancelación al soltar la sesión.
   - Verificado en Windows: `--selftest --list` enumera 2 pantallas 1920×1080; `--selftest --display` abre la captura («Captura DXGI en marcha: pantalla 0 1920x1080»), la fuente reporta Ok y RTMP sigue en Live. Matiz honesto: el compositor stub aún emite el gradiente sintético (ignora capas), así que el contenido grabado todavía no es la pantalla — eso es M5.
   - Pendiente M3b: cámara/micrófono (Media Foundation), audio del sistema (WASAPI), captura de ventana (Graphics Capture; hoy avisa y no captura), cursor en duplicación.
+- T5: M4 preview en Windows + assets. Linked S1. Status: done (con defecto de iconos documentado).
+  - `draw_surfaces` del renderer D3D11 de GPUI 0.3.12 es un stub vacío y `PaintSurface` no tiene textura fuera de macOS: no hay superficie externa en Windows. Preview vía `paint_image` con `RenderImage` desde el frame convertido a BGRA en CPU (NV12 con coeficientes 601/709 según `is_bt601`), poda del atlas conservando las últimas 8 imágenes. El compositor stub ya devuelve frames de preview (`render_preview_from_output`).
+  - Verificado: la app corre en Windows con el preview activo sin panics en el log (proceso vivo minutos; la captura de pantalla propia quedó tras el navegador del usuario, que estaba en uso).
+  - Defecto conocido (preexistente, también en macOS): iconos del catálogo gpui-kit que no están en el set por defecto (`cpu`, `memory-stick`, `settings`, …) aparecen como huecos y el log se llena de «could not find asset». `AllAssets` tampoco los trae en el binario cross (el embed no contiene el SVG). Corrección robusta: añadir los iconos que falte a `resources/icons` propios o actualizar gpui-kit; no bloquea M4.
 
 ## Log
 

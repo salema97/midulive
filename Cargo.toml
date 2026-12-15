@@ -15,8 +15,10 @@ crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 getrandom = "0.3"
 gpui-kit = "0.10.0"
+image = { version = "0.25", default-features = false }
 log = "0.4.35"
 parking_lot = "0.13.0"
+smallvec = "1"
 platform = { package = "midulive-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }
 rustls = "0.23"

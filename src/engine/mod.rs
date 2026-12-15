@@ -707,8 +707,13 @@ pub mod compositor {
             Layer
         }
 
-        pub fn render_preview_from_output(&mut self, _output: &PixelBuffer, _pw: u32, _ph: u32) -> Option<PixelBuffer> {
-            None
+        pub fn render_preview_from_output(&mut self, output: &PixelBuffer, pw: u32, ph: u32) -> Option<PixelBuffer> {
+            // Igual que en macOS se devuelve directo si el programa ya es
+            // grande; si no, el stub genera el frame del tamaño pedido.
+            if direct_preview(output, pw, ph) {
+                return Some(output.clone());
+            }
+            self.make_frame(Target::Preview(pw, ph))
         }
 
         pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}

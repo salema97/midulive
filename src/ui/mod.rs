@@ -201,7 +201,13 @@ impl AssetSource for AppAssets {
         if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
-        gpui_kit::assets::Assets.load(path)
+        // El set por defecto no trae todos los iconos del catálogo (p. ej.
+        // `cpu`: la barra de estado los pedía y faltaban en todas las
+        // plataformas); se completa con el catálogo entero.
+        match gpui_kit::assets::Assets.load(path) {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            _ => gpui_kit::assets::AllAssets.load(path),
+        }
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
