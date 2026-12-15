@@ -514,7 +514,7 @@ pub mod devices {
 #[cfg(not(target_os = "macos"))]
 pub mod compositor {
     use super::sys::{BufferPool, ColorMatrix, PixelBuffer};
-    use crate::config::{ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, Scene, TwitchAlert};
+    use crate::config::{ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, Scene, SourceKind, TwitchAlert, contain};
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -529,9 +529,24 @@ pub mod compositor {
         pub person: Option<PixelBuffer>,
     }
 
-    /// Capa ya resuelta: opaca fuera de macOS (el stub no compone nada).
     #[derive(Clone)]
-    pub struct Layer;
+    enum CpuContent {
+        Color(u32),
+        Frame(PixelBuffer),
+    }
+
+    /// Capa ya resuelta en CPU: contenido + rectángulo destino en el lienzo.
+    #[derive(Clone)]
+    pub struct Layer {
+        content: CpuContent,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        opacity: f32,
+        region: [f32; 4],
+        person: Option<PixelBuffer>,
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Target {
@@ -539,7 +554,7 @@ pub mod compositor {
         Preview(u32, u32),
     }
 
-    /// Trabajo en curso: en el stub guarda el frame ya compuesto en CPU.
+    /// Trabajo terminado en el stub: el frame ya está compuesto en CPU.
     pub struct PendingRender {
         frame: Option<PixelBuffer>,
         preview: Option<PixelBuffer>,
@@ -569,41 +584,163 @@ pub mod compositor {
         pub chat_rect: Option<(f32, f32, f32, f32)>,
         sizes_changed: bool,
         canvas: (u32, u32),
+        images: HashMap<String, PixelBuffer>,
+    }
+
+    /// Bilineal de un canal con función de acceso (x, y) ya acotada.
+    fn bilinear(get: impl Fn(usize, usize) -> f32, w: usize, h: usize, x: f32, y: f32) -> f32 {
+        let x = x.clamp(0.0, w.saturating_sub(1) as f32);
+        let y = y.clamp(0.0, h.saturating_sub(1) as f32);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let top = get(x0, y0) * (1.0 - fx) + get(x1, y0) * fx;
+        let bottom = get(x0, y1) * (1.0 - fx) + get(x1, y1) * fx;
+        top * (1.0 - fy) + bottom * fy
     }
 
     impl Compositor {
         pub fn new(_metal: MetalResources) -> Self {
-            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false, canvas: (0, 0) }
+            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false, canvas: (0, 0), images: HashMap::new() }
         }
 
         pub fn renderer(&self) -> super::gpu::Renderer {
             super::gpu::Renderer::Metal { name: "Windows (stub)".to_string(), registry_id: 0 }
         }
 
-        pub fn set_canvas(&mut self, width: u32, height: u32) { self.canvas = (width, height); }
+        pub fn set_canvas(&mut self, width: u32, height: u32) {
+            self.canvas = (width, height);
+        }
         pub fn release_unused_pools(&mut self, _program: bool, _preview: bool) {}
         pub fn finish_transition(&self) {}
         pub fn share_images(&mut self, _other: &Compositor) {}
         pub fn trim_hidden(&self, _now: std::time::Instant) {}
-        pub fn clear_images(&self) {}
+        pub fn clear_images(&mut self) {
+            self.images.clear();
+        }
 
-        pub fn retain_sources(&mut self, _keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {}
+        pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {
+            self.native_sizes.retain(|id, _| keep.contains_key(id));
+        }
 
         pub fn take_sizes_changed(&mut self) -> bool {
             std::mem::take(&mut self.sizes_changed)
         }
 
-        pub fn compose(&mut self, _scene: &Scene, _frame_for: impl FnMut(usize) -> Option<SourceFrame>) -> Vec<Layer> {
-            Vec::new()
+        fn note_size(&mut self, id: u64, size: (f32, f32)) {
+            if self.native_sizes.get(&id) != Some(&size) {
+                self.native_sizes.insert(id, size);
+                self.sizes_changed = true;
+            }
+        }
+
+        fn load_image(&mut self, path: &str) -> Option<PixelBuffer> {
+            if let Some(buffer) = self.images.get(path) {
+                return Some(buffer.clone());
+            }
+            let image = image::open(path).ok()?.to_rgba8();
+            let (w, h) = (image.width(), image.height());
+            let mut pool = BufferPool::new(w, h, platform::cv::FORMAT_BGRA, ColorMatrix::Bt709)?;
+            let mut frame = pool.next_mut()?;
+            {
+                let mut lock = frame.lock()?;
+                let plane = lock.plane_mut(0)?;
+                for y in 0..h as usize {
+                    let src = &image.as_raw()[y * w as usize * 4..(y + 1) * w as usize * 4];
+                    let dst = &mut plane.data[y * plane.stride..y * plane.stride + src.len()];
+                    // RGBA -> BGRA por píxel.
+                    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                    }
+                }
+            }
+            let shared = frame.into_shared();
+            self.images.insert(path.to_string(), shared.clone());
+            Some(shared)
+        }
+
+        pub fn compose(&mut self, scene: &Scene, frame_for: impl FnMut(usize) -> Option<SourceFrame>) -> Vec<Layer> {
+            self.compose_at(scene, crate::config::now_ms(), frame_for)
         }
 
         pub fn compose_at(
             &mut self,
-            _scene: &Scene,
+            scene: &Scene,
             _now_ms: u64,
-            _frame_for: impl FnMut(usize) -> Option<SourceFrame>,
+            mut frame_for: impl FnMut(usize) -> Option<SourceFrame>,
         ) -> Vec<Layer> {
-            Vec::new()
+            // CPU v1: color, frames con contain+crop (pantalla/ventana/
+            // cámara/vídeo/web) e imagen de disco. Texto, cuentas atrás,
+            // chat, alertas y navegador se componen en M5 (raster/GPU), y
+            // los efectos de forma/borde/sombra también; la máscara de
+            // persona sí se aplica (recorte por alfa).
+            let mut layers = Vec::with_capacity(scene.sources.len());
+            for (index, source) in scene.sources.iter().enumerate() {
+                let layout = source.layout(crate::config::Canvas::Main);
+                if !layout.visible || layout.w < 1.0 || layout.h < 1.0 || source.opacity <= 0.001 {
+                    continue;
+                }
+                let rect = (layout.x, layout.y, layout.w, layout.h);
+                let layer = match &source.kind {
+                    SourceKind::Color { rgb } => Some(Layer {
+                        content: CpuContent::Color(*rgb),
+                        x: rect.0,
+                        y: rect.1,
+                        w: rect.2,
+                        h: rect.3,
+                        opacity: source.opacity,
+                        region: [0.0, 0.0, 1.0, 1.0],
+                        person: None,
+                    }),
+                    SourceKind::Image { path } => {
+                        let Some(buffer) = self.load_image(path) else { continue };
+                        let (iw, ih) = (buffer.width() as f32, buffer.height() as f32);
+                        self.note_size(source.id, (iw, ih));
+                        let ((x, y, w, h), _) = contain(rect, layout.crop.visible((iw, ih)));
+                        Some(Layer {
+                            content: CpuContent::Frame(buffer),
+                            x,
+                            y,
+                            w,
+                            h,
+                            opacity: source.opacity,
+                            region: layout.crop.uv((iw, ih)),
+                            person: None,
+                        })
+                    }
+                    SourceKind::Display { .. }
+                    | SourceKind::Window { .. }
+                    | SourceKind::Camera { .. }
+                    | SourceKind::Video { .. }
+                    | SourceKind::Browser(_) => {
+                        let Some(sampled) = frame_for(index) else { continue };
+                        let (iw, ih) = (sampled.frame.width() as f32, sampled.frame.height() as f32);
+                        if iw < 1.0 || ih < 1.0 {
+                            continue;
+                        }
+                        self.note_size(source.id, (iw, ih));
+                        let ((x, y, w, h), _) = contain(rect, layout.crop.visible((iw, ih)));
+                        Some(Layer {
+                            content: CpuContent::Frame(sampled.frame),
+                            x,
+                            y,
+                            w,
+                            h,
+                            opacity: source.opacity,
+                            region: layout.crop.uv((iw, ih)),
+                            person: sampled.person.filter(|_| source.effects.remove_background),
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(layer) = layer {
+                    layers.push(layer);
+                }
+            }
+            layers
         }
 
         pub fn recycle_layers(&mut self, _layers: Vec<Layer>) {}
@@ -628,92 +765,259 @@ pub mod compositor {
             false
         }
 
-        pub fn render(&mut self, _layers: &[Layer], target: Target) -> Option<PixelBuffer> {
-            self.make_frame(target)
-        }
-
-        /// Frame sintético NV12 en CPU (gradiente) del tamaño del destino:
-        /// sin GPU todavía (M5) el pipeline necesita frames reales para
-        /// llegar al encoder; las capas se ignoran de momento.
-        fn make_frame(&self, target: Target) -> Option<PixelBuffer> {
-            let (w, h) = match target {
+        fn target_size(&self, target: Target) -> (u32, u32) {
+            match target {
                 Target::Program => {
-                    if self.canvas == (0, 0) { (1280, 720) } else { self.canvas }
+                    if self.canvas == (0, 0) {
+                        (1280, 720)
+                    } else {
+                        self.canvas
+                    }
                 }
                 Target::Preview(w, h) => (w.max(16), h.max(16)),
-            };
-            let pool = BufferPool::new(w, h, platform::cv::FORMAT_NV12_VIDEO, ColorMatrix::Bt709)?;
-            let mut frame = pool.next_mut()?;
-            let mut lock = frame.lock()?;
-            let luma = lock.plane_mut(0)?;
-            for y in 0..luma.height {
-                let row = &mut luma.data[y * luma.stride..(y + 1) * luma.stride];
-                for (x, px) in row.iter_mut().take(luma.width).enumerate() {
-                    *px = 16 + (x * 200 / luma.width.max(1)) as u8;
+            }
+        }
+
+        /// Compone las capas en un lienzo BGRA nuevo (o sobre uno dado, para
+        /// la segunda mitad de una transición).
+        fn draw_layers(&self, target: Target, layers: &[Layer], mut canvas: Option<Vec<u8>>, alpha_scale: f32) -> Option<(Vec<u8>, u32, u32)> {
+            let (w, h) = self.target_size(target);
+            let (w, h) = (w as usize, h as usize);
+            let mut bgra = canvas.take().unwrap_or_else(|| {
+                let mut v = vec![0u8; w * h * 4];
+                for px in v.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                v
+            });
+            for layer in layers {
+               Self::draw_layer(&mut bgra, w, h, layer, alpha_scale);
+            }
+            Some((bgra, w as u32, h as u32))
+        }
+
+        fn draw_layer(bgra: &mut [u8], cw: usize, ch: usize, layer: &Layer, alpha_scale: f32) {
+            let x0 = layer.x.round().max(0.0) as i32;
+            let y0 = layer.y.round().max(0.0) as i32;
+            let x1 = (layer.x + layer.w).round().min(cw as f32) as i32;
+            let y1 = (layer.y + layer.h).round().min(ch as f32) as i32;
+            if x1 <= x0 || y1 <= y0 || layer.w < 1.0 || layer.h < 1.0 {
+                return;
+            }
+            let global_alpha = (layer.opacity * alpha_scale).clamp(0.0, 1.0);
+            match &layer.content {
+                CpuContent::Color(rgb) => {
+                    let (r, g, b) = (((rgb >> 16) & 0xFF) as f32, ((rgb >> 8) & 0xFF) as f32, (rgb & 0xFF) as f32);
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let i = (y as usize * cw + x as usize) * 4;
+                            bgra[i] = (b * global_alpha + bgra[i] as f32 * (1.0 - global_alpha)).round().clamp(0.0, 255.0) as u8;
+                            bgra[i + 1] = (g * global_alpha + bgra[i + 1] as f32 * (1.0 - global_alpha)).round().clamp(0.0, 255.0) as u8;
+                            bgra[i + 2] = (r * global_alpha + bgra[i + 2] as f32 * (1.0 - global_alpha)).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                CpuContent::Frame(frame) => {
+                    let Some(lock) = frame.lock_read() else { return };
+                    let Some(person_lock) = layer.person.as_ref().and_then(|p| p.lock_read()) else {
+                        // Sin máscara sigue el camino normal de abajo.
+                        Self::draw_frame(bgra, cw, ch, layer, frame, &lock, None, global_alpha);
+                        return;
+                    };
+                    Self::draw_frame(bgra, cw, ch, layer, frame, &lock, Some(&person_lock), global_alpha);
                 }
             }
-            if let Some(chroma) = lock.plane_mut(1) {
-                chroma.data.fill(128);
+        }
+
+        fn draw_frame(
+            bgra: &mut [u8],
+            cw: usize,
+            ch: usize,
+            layer: &Layer,
+            frame: &PixelBuffer,
+            lock: &platform::cv::ReadLock<'_>,
+            person_lock: Option<&platform::cv::ReadLock<'_>>,
+            global_alpha: f32,
+        ) {
+            let (iw, ih) = (frame.width(), frame.height());
+            if iw == 0 || ih == 0 {
+                return;
+            }
+            let planar = frame.is_planar();
+            let bt709 = !frame.is_bt601();
+            let x0 = layer.x.round().max(0.0) as i32;
+            let y0 = layer.y.round().max(0.0) as i32;
+            let x1 = (layer.x + layer.w).round().min(cw as f32) as i32;
+            let y1 = (layer.y + layer.h).round().min(ch as f32) as i32;
+            let Some(y_plane) = lock.plane(0) else { return };
+            let uv_plane = if planar { lock.plane(1) } else { None };
+            for dy in y0..y1 {
+                let v = layer.region[1] + (dy as f32 + 0.5 - layer.y) / layer.h * (layer.region[3] - layer.region[1]);
+                let sy = v.clamp(0.0, 1.0) * ih as f32 - 0.5;
+                for dx in x0..x1 {
+                    let u = layer.region[0] + (dx as f32 + 0.5 - layer.x) / layer.w * (layer.region[2] - layer.region[0]);
+                    let sx = u.clamp(0.0, 1.0) * iw as f32 - 0.5;
+                    let (r, g, b, a) = if planar {
+                        let lum = bilinear(|x, y| y_plane.data[y * y_plane.stride + x] as f32, iw, ih, sx, sy);
+                        let Some(uv) = &uv_plane else { continue };
+                        let (uw, uh) = (iw / 2, ih / 2);
+                        let uu = bilinear(|x, y| uv.data[y * uv.stride + x * 2] as f32, uw.max(1), uh.max(1), sx / 2.0, sy / 2.0) - 128.0;
+                        let vv = bilinear(|x, y| uv.data[y * uv.stride + x * 2 + 1] as f32, uw.max(1), uh.max(1), sx / 2.0, sy / 2.0) - 128.0;
+                        let c = lum - 16.0;
+                        if bt709 {
+                            (1.164 * c + 1.793 * vv, 1.164 * c - 0.533 * vv - 0.213 * uu, 1.164 * c + 2.115 * uu, 255.0)
+                        } else {
+                            (1.164 * c + 1.596 * vv, 1.164 * c - 0.813 * vv - 0.391 * uu, 1.164 * c + 2.018 * uu, 255.0)
+                        }
+                    } else {
+                        let chan = |c: usize| bilinear(|x, y| y_plane.data[y * y_plane.stride + x * 4 + c] as f32, iw, ih, sx, sy);
+                        (chan(2), chan(1), chan(0), chan(3))
+                    };
+                    let mut alpha = global_alpha * (a / 255.0);
+                    if let Some(mask_lock) = person_lock
+                        && let Some(mask_plane) = mask_lock.plane(0)
+                    {
+                        let mx = ((u.clamp(0.0, 1.0) * (mask_plane.width as f32 - 1.0)).round() as usize).min(mask_plane.width - 1);
+                        let my = ((v.clamp(0.0, 1.0) * (mask_plane.height as f32 - 1.0)).round() as usize).min(mask_plane.height - 1);
+                        alpha *= mask_plane.data[my * mask_plane.stride + mx] as f32 / 255.0;
+                    }
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let i = (dy as usize * cw + dx as usize) * 4;
+                    bgra[i] = (b * alpha + bgra[i] as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+                    bgra[i + 1] = (g * alpha + bgra[i + 1] as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+                    bgra[i + 2] = (r * alpha + bgra[i + 2] as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        /// BGRA (lienzo) → frame NV12 BT.709 de rango vídeo para el encoder.
+        fn to_nv12(bgra: &[u8], w: u32, h: u32) -> Option<PixelBuffer> {
+            let pool = BufferPool::new(w, h, platform::cv::FORMAT_NV12_VIDEO, ColorMatrix::Bt709)?;
+            let mut frame = pool.next_mut()?;
+            let (wu, hu) = (w as usize, h as usize);
+            {
+                let mut lock = frame.lock()?;
+                let y_plane = lock.plane_mut(0)?;
+                for y in 0..hu {
+                    for x in 0..wu {
+                        let i = (y * wu + x) * 4;
+                        let (b, g, r) = (bgra[i] as f32, bgra[i + 1] as f32, bgra[i + 2] as f32);
+                        y_plane.data[y * y_plane.stride + x] =
+                            (16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 219.0 / 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                let uv_plane = lock.plane_mut(1)?;
+                for y in 0..hu / 2 {
+                    for x in 0..wu / 2 {
+                        // Promedio del bloque 2×2 para el croma.
+                        let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let i = ((y * 2 + dy) * wu + x * 2 + dx) * 4;
+                                b += bgra[i] as f32;
+                                g += bgra[i + 1] as f32;
+                                r += bgra[i + 2] as f32;
+                            }
+                        }
+                        let (r, g, b) = (r / 4.0, g / 4.0, b / 4.0);
+                        uv_plane.data[y * uv_plane.stride + x * 2] =
+                            (128.0 + (-0.1146 * r - 0.3854 * g + 0.5 * b) * 224.0 / 255.0).round().clamp(0.0, 255.0) as u8;
+                        uv_plane.data[y * uv_plane.stride + x * 2 + 1] =
+                            (128.0 + (0.5 * r - 0.4542 * g - 0.0458 * b) * 224.0 / 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
             }
             Some(frame.into_shared())
         }
 
+        fn render_canvas(&self, target: Target, layers: &[Layer]) -> Option<PixelBuffer> {
+            let (bgra, w, h) = self.draw_layers(target, layers, None, 1.0)?;
+            Self::to_nv12(&bgra, w, h)
+        }
+
+        pub fn render(&mut self, layers: &[Layer], target: Target) -> Option<PixelBuffer> {
+            self.render_canvas(target, layers)
+        }
+
         pub fn render_frame(
             &mut self,
-            _layers: &[Layer],
+            layers: &[Layer],
             target: Target,
             _preview_size: Option<(u32, u32)>,
         ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-            self.make_frame(target).map(|frame| (frame, None))
+            self.render_canvas(target, layers).map(|frame| (frame, None))
         }
 
         pub fn submit_frame(
             &mut self,
-            _layers: &[Layer],
+            layers: &[Layer],
             target: Target,
             _preview_size: Option<(u32, u32)>,
         ) -> Option<PendingRender> {
-            self.make_frame(target).map(|frame| PendingRender { frame: Some(frame), preview: None })
+            self.render_canvas(target, layers).map(|frame| PendingRender { frame: Some(frame), preview: None })
         }
 
         #[cfg(test)]
         pub fn render_transition(
             &mut self,
-            _first: &[Layer],
-            _second: Option<&[Layer]>,
-            _opacity: f32,
-            _target: Target,
-            _preview_size: Option<(u32, u32)>,
+            first: &[Layer],
+            second: Option<&[Layer]>,
+            opacity: f32,
+            target: Target,
+            preview_size: Option<(u32, u32)>,
         ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-            None
+            let pending = self.submit_transition(first, second, opacity, target, preview_size)?;
+            self.complete_render(pending)
         }
 
         pub fn submit_transition(
             &mut self,
-            _first: &[Layer],
-            _second: Option<&[Layer]>,
-            _opacity: f32,
-            _target: Target,
+            first: &[Layer],
+            second: Option<&[Layer]>,
+            opacity: f32,
+            target: Target,
             _preview_size: Option<(u32, u32)>,
         ) -> Option<PendingRender> {
-            None
+            let (mut bgra, w, h) = self.draw_layers(target, first, None, 1.0)?;
+            if let Some(second) = second {
+                let (drawn, _, _) = self.draw_layers(target, second, Some(std::mem::take(&mut bgra)), opacity)?;
+                bgra = drawn;
+            }
+            Self::to_nv12(&bgra, w, h).map(|frame| PendingRender { frame: Some(frame), preview: None })
         }
 
         pub fn complete_render(&mut self, mut pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
             Some((pending.frame.take()?, pending.preview.take()))
         }
 
-        pub fn full_layer(&self, _frame: PixelBuffer, _opacity: f32) -> Layer {
-            Layer
+        pub fn full_layer(&self, frame: PixelBuffer, opacity: f32) -> Layer {
+            let (w, h) = if self.canvas == (0, 0) {
+                (frame.width() as f32, frame.height() as f32)
+            } else {
+                (self.canvas.0 as f32, self.canvas.1 as f32)
+            };
+            Layer { content: CpuContent::Frame(frame), x: 0.0, y: 0.0, w, h, opacity, region: [0.0, 0.0, 1.0, 1.0], person: None }
         }
 
         pub fn render_preview_from_output(&mut self, output: &PixelBuffer, pw: u32, ph: u32) -> Option<PixelBuffer> {
             // Igual que en macOS se devuelve directo si el programa ya es
-            // grande; si no, el stub genera el frame del tamaño pedido.
+            // grande; si no, se escala el programa al tamaño del preview.
             if direct_preview(output, pw, ph) {
                 return Some(output.clone());
             }
-            self.make_frame(Target::Preview(pw, ph))
+            let layer = Layer {
+                content: CpuContent::Frame(output.clone()),
+                x: 0.0,
+                y: 0.0,
+                w: pw as f32,
+                h: ph as f32,
+                opacity: 1.0,
+                region: [0.0, 0.0, 1.0, 1.0],
+                person: None,
+            };
+            self.render_canvas(Target::Preview(pw, ph), &[layer])
         }
 
         pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}

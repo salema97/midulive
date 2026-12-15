@@ -33,6 +33,9 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
   - `draw_surfaces` del renderer D3D11 de GPUI 0.3.12 es un stub vacío y `PaintSurface` no tiene textura fuera de macOS: no hay superficie externa en Windows. Preview vía `paint_image` con `RenderImage` desde el frame convertido a BGRA en CPU (NV12 con coeficientes 601/709 según `is_bt601`), poda del atlas conservando las últimas 8 imágenes. El compositor stub ya devuelve frames de preview (`render_preview_from_output`).
   - Verificado: la app corre en Windows con el preview activo sin panics en el log (proceso vivo minutos; la captura de pantalla propia quedó tras el navegador del usuario, que estaba en uso).
   - Defecto conocido (preexistente, también en macOS): iconos del catálogo gpui-kit que no están en el set por defecto (`cpu`, `memory-stick`, `settings`, …) aparecen como huecos y el log se llena de «could not find asset». `AllAssets` tampoco los trae en el binario cross (el embed no contiene el SVG). Corrección robusta: añadir los iconos que falte a `resources/icons` propios o actualizar gpui-kit; no bloquea M4.
+- T6: M5a compositor CPU real en Windows. Linked S1. Status: done.
+  - El stub compone capas de verdad: fuentes Color, frames (pantalla/ventana/cámara/vídeo/web) con `contain` + recorte `Crop::uv`, imagen de disco decodificada (png/jpeg) y máscara de persona por alfa; transiciones fundido cruzado; salida NV12 BT.709 para el encoder y preview escalado. Texto, cuentas atrás, chat, alertas, navegador WebView2 y efectos de forma/borde/sombra quedan para M5b (raster/GPU).
+  - Verificado en Windows: `--selftest --display` graba un MP4 cuyo frame (extraído con ffmpeg) muestra fondo azul + barra roja de las fuentes Color del selftest y la pantalla capturada real insertada centrada con contain; RTMP en Live a ~1.4 Mbps (contenido real vs 236 kbps del gradiente).
 
 ## Log
 
