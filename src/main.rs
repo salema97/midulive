@@ -76,6 +76,9 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
 
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
+/// En Unix usa `exec` (mismo PID); fuera de Unix no existe el reemplazo y
+/// esta llamada es un no-op (el ajuste que la motivó es de macOS).
+#[cfg(unix)]
 fn relaunch_with_env(key: &str, value: &str) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };
@@ -84,3 +87,6 @@ fn relaunch_with_env(key: &str, value: &str) {
     let error = std::process::Command::new(&exe).arg0(arg0).args(args).env(key, value).exec();
     eprintln!("[WARN] No se pudo relanzar con {key}={value}: {error}");
 }
+
+#[cfg(not(unix))]
+fn relaunch_with_env(_key: &str, _value: &str) {}

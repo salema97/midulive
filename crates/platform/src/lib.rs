@@ -37,7 +37,13 @@ pub mod cm;
 pub mod consts;
 #[cfg(target_os = "macos")]
 pub mod cv;
+#[cfg(not(target_os = "macos"))]
+#[path = "cv_windows.rs"]
+pub mod cv;
 #[cfg(target_os = "macos")]
+pub mod fs;
+#[cfg(not(target_os = "macos"))]
+#[path = "fs_windows.rs"]
 pub mod fs;
 #[cfg(target_os = "macos")]
 pub mod input;
@@ -46,6 +52,9 @@ pub mod iokit;
 #[cfg(target_os = "macos")]
 pub mod metal;
 #[cfg(target_os = "macos")]
+pub mod process;
+#[cfg(not(target_os = "macos"))]
+#[path = "process_windows.rs"]
 pub mod process;
 #[cfg(target_os = "macos")]
 pub mod text;

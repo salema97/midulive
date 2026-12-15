@@ -1,5 +1,8 @@
-//! Utilidades comunes sobre CoreFoundation / CoreVideo.
+//! Utilidades comunes sobre los buffers de frame (`platform::cv`): en macOS
+//! son `CVPixelBuffer` (IOSurface); fuera de macOS, buffers en CPU con la
+//! misma superficie (ver `crates/platform/src/cv_windows.rs`).
 
+#[cfg(target_os = "macos")]
 pub use platform::cf::{as_cfdict, dict, set_bool};
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 
@@ -42,13 +45,15 @@ pub fn now_ns() -> u64 {
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    // FourCC `BGRA` (el mismo valor que `kCVPixelFormatType_32BGRA` en macOS):
+    // se compara el formato sin depender de las constantes de CoreVideo.
+    const BGRA: u32 = 0x4247_5241;
     let (w, h) = (frame.width(), frame.height());
     if w == 0 || h == 0 {
         return false;
     }
     let planar = frame.is_planar();
-    if !planar && frame.pixel_format() != kCVPixelFormatType_32BGRA {
+    if !planar && frame.pixel_format() != BGRA {
         return false;
     }
     let Some(lock) = frame.lock_read() else { return false };

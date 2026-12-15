@@ -13,7 +13,9 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
 ## Tasks
 
 - T1: Dependencias Apple solo en target macOS (raíz + crates/platform), lib de platform vacía fuera de macOS, build.rs sin flag de enlazador de macOS en Windows. Linked S1, S3. Route: inline (unidad única sin trigger de escritor). Status: done. Evidencia: `cargo check -p midulive-platform --target x86_64-pc-windows-msvc` exit 0; app completa sigue exit 101 bloqueada en build scripts de dependencias GPUI (ver Log).
-- T2: Superficie de errores del engine en Windows (imports objc2 directos en src/engine/devices.rs, media.rs, sys.rs) y tipos neutros PixelBuffer/PixelFormat. Linked S1. Status: pending, bloqueada por T1.
+- T2: Superficie de errores del engine en Windows (imports objc2 directos en src/engine/devices.rs, media.rs, sys.rs) y tipos neutros PixelBuffer/PixelFormat. Linked S1. Status: in-progress (T2a hecha: 56→36 errores; queda T2b).
+  - T2a: stubs neutros en platform para Windows (`cv` PixelBuffer en CPU con la misma API, `fs`, `process`), `sys` sin constantes de CoreVideo, fuera Unix en config/main/update, `gpu`/`obs_import` gateados a macOS con stub vacío, stubs de `browser`/`media`/`segment` y AAC en el engine (misma API pública). Verificado en Docker xwin local: `cargo xwin check --target x86_64-pc-windows-msvc` baja de 56 a 36 errores.
+  - T2b (pendiente): stubs/gateo de `compositor.rs` (+chat_feed, twitch_alerts), `devices.rs`, `video_encoder.rs` y el Waker Unix de `twitch/chat.rs` (2 errores). Ahí están los 36 restantes.
 - T3: M2 encoder Media Foundation + selftest headless en Windows. Linked S1. Status: pending.
 
 ## Log

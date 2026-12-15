@@ -572,7 +572,28 @@ fn soft_clip(s: f32) -> f32 {
 
 // ---------- AAC ----------
 
+#[cfg(target_os = "macos")]
 pub use platform::aac::AacEncoder;
+
+/// Stub fuera de macOS: sin AudioToolbox no hay AAC hasta el encoder de
+/// Media Foundation (M2 del plan). Misma API que `platform::aac` para que
+/// el mezclador no cambie; `new` falla y el arranque lo reporta tal cual.
+#[cfg(not(target_os = "macos"))]
+pub struct AacEncoder;
+
+#[cfg(not(target_os = "macos"))]
+impl AacEncoder {
+    pub fn new(_sample_rate: u32, _rate: u32, _channels: u32, _frames_per_packet: u32, _bitrate: u32) -> Result<Self, i32> {
+        Err(-1)
+    }
+    pub fn reset(&mut self) {}
+    pub fn leading_frames(&self) -> u32 {
+        0
+    }
+    pub fn encode(&mut self, _pcm: &[f32]) -> Result<Option<&[u8]>, i32> {
+        Ok(None)
+    }
+}
 
 /// Codificador AAC-LC a `rate` Hz para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.
 fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {

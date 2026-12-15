@@ -1,4 +1,5 @@
 pub mod audio;
+#[cfg(target_os = "macos")]
 pub mod browser;
 pub mod capture;
 pub mod compositor;
@@ -7,10 +8,12 @@ pub mod devices;
 pub mod enhanced;
 pub mod flv;
 pub mod gpu;
+#[cfg(target_os = "macos")]
 pub mod media;
 pub mod output;
 pub mod recorder;
 pub mod rtmp;
+#[cfg(target_os = "macos")]
 pub mod segment;
 pub mod sys;
 pub mod video_encoder;
@@ -67,4 +70,81 @@ pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn
 pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
     let video = VideoSettings::default();
     Some(Arc::new(devices::ScreenCapture::start(devices::ScreenTarget::SystemAudio, None, Some(input), &video, None)))
+}
+
+// Stubs fuera de macOS (M1/M2 del plan): misma API pública que los módulos
+// reales, sin capturar nada. Las fuentes quedan en negro hasta que llegue
+// su implementación (WebView2 en M5, Media Foundation en M2, ONNX en M5);
+// el resto del engine no cambia según la plataforma.
+
+#[cfg(not(target_os = "macos"))]
+pub mod browser {
+    use super::capture::FrameSlot;
+    use crate::config::BrowserSource;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// Fuente web: en Windows llega con WebView2 (M5).
+    pub struct BrowserCapture;
+
+    impl BrowserCapture {
+        pub fn start(_source: &BrowserSource, _slot: Arc<FrameSlot>, _active: Arc<AtomicBool>) -> Self {
+            Self
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod media {
+    use super::audio::AudioInput;
+    use super::capture::FrameSlot;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Control de una fuente de vídeo: misma forma que en macOS.
+    pub struct VideoControl {
+        pub audio: Arc<AudioInput>,
+        pub looping: AtomicBool,
+    }
+
+    impl Default for VideoControl {
+        fn default() -> Self {
+            Self { audio: Arc::new(AudioInput::default()), looping: AtomicBool::new(true) }
+        }
+    }
+
+    /// Reproductor de fichero: en Windows llega con Media Foundation (M2).
+    pub struct VideoPlayer {
+        control: Arc<VideoControl>,
+    }
+
+    impl VideoPlayer {
+        pub fn start(_path: &str, _slot: Arc<FrameSlot>, control: Arc<VideoControl>, _active: Arc<AtomicBool>, _fps: u32) -> Self {
+            // `looping` deja de tener efecto sin reproducción; se conserva
+            // el control para que el llamante no dependa de la plataforma.
+            let _ = control.looping.load(Ordering::Relaxed);
+            Self { control }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod segment {
+    use super::capture::{FrameSlot, MaskedSlot};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// Recorte de persona: en Windows llega con ONNX Runtime (M5). La
+    /// salida existe (vacía) para que el compositor trate la máscara igual.
+    pub struct Segmenter {
+        pub output: Arc<MaskedSlot>,
+        /// Calidad «rápida» (menos CPU) en vez de «equilibrada».
+        pub fast: bool,
+    }
+
+    impl Segmenter {
+        pub fn start(_input: Arc<FrameSlot>, fast: bool, _active: Arc<AtomicBool>) -> Self {
+            Self { output: Arc::new(MaskedSlot::default()), fast }
+        }
+    }
 }
