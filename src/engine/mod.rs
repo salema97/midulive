@@ -569,6 +569,34 @@ pub mod compositor {
     }
 
     /// Capa ya resuelta en CPU: contenido + rectángulo destino en el lienzo.
+    /// Forma de recorte/borde/sombra de una capa (SDF en el pintado).
+    #[derive(Clone)]
+    struct ShapeFx {
+        cx: f32,
+        cy: f32,
+        hw: f32,
+        hh: f32,
+        radius: f32,
+        border_width: f32,
+        border_rgb: u32,
+        blur: f32,
+    }
+
+    impl ShapeFx {
+        /// Distancia con signo a la caja redondeada (negativo = dentro).
+        fn sdf(&self, px: f32, py: f32) -> f32 {
+            let r = self.radius.min(self.hw.min(self.hh));
+            let qx = (px - self.cx).abs() - (self.hw - r);
+            let qy = (py - self.cy).abs() - (self.hh - r);
+            let ax = qx.max(0.0);
+            let ay = qy.max(0.0);
+            (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
+        }
+        fn alpha(&self, px: f32, py: f32) -> f32 {
+            (0.5 - self.sdf(px, py)).clamp(0.0, 1.0)
+        }
+    }
+
     #[derive(Clone)]
     pub struct Layer {
         content: CpuContent,
@@ -579,6 +607,8 @@ pub mod compositor {
         opacity: f32,
         region: [f32; 4],
         person: Option<PixelBuffer>,
+        shape: Option<ShapeFx>,
+        shadow: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -727,6 +757,8 @@ pub mod compositor {
                         opacity: source.opacity,
                         region: [0.0, 0.0, 1.0, 1.0],
                         person: None,
+                        shape: None,
+                        shadow: false,
                     }),
                     SourceKind::Image { path } => {
                         let Some(buffer) = self.load_image(path) else { continue };
@@ -742,6 +774,8 @@ pub mod compositor {
                             opacity: source.opacity,
                             region: layout.crop.uv((iw, ih)),
                             person: None,
+                            shape: None,
+                            shadow: false,
                         })
                     }
                     SourceKind::Display { .. }
@@ -765,6 +799,8 @@ pub mod compositor {
                             opacity: source.opacity,
                             region: layout.crop.uv((iw, ih)),
                             person: sampled.person.filter(|_| source.effects.remove_background),
+                            shape: None,
+                            shadow: false,
                         })
                     }
                     SourceKind::Text { text, size, rgb } => Some(Layer {
@@ -776,6 +812,8 @@ pub mod compositor {
                         opacity: source.opacity,
                         region: [0.0, 0.0, 1.0, 1.0],
                         person: None,
+                        shape: None,
+                        shadow: false,
                     }),
                     SourceKind::Countdown(countdown) => Some(Layer {
                         content: CpuContent::Text {
@@ -791,10 +829,30 @@ pub mod compositor {
                         opacity: source.opacity,
                         region: [0.0, 0.0, 1.0, 1.0],
                         person: None,
+                        shape: None,
+                        shadow: false,
                     }),
                     _ => None,
                 };
-                if let Some(layer) = layer {
+                if let Some(mut layer) = layer {
+                    if let Some(shape) = shape_of(&source.effects, layer.x, layer.y, layer.w, layer.h) {
+                        if source.effects.shadow {
+                            let blur = shape.blur;
+                            layers.push(Layer {
+                                content: CpuContent::Color(0),
+                                x: layer.x - blur * 1.5,
+                                y: layer.y - blur * 1.5 + blur * 0.45,
+                                w: layer.w + blur * 3.0,
+                                h: layer.h + blur * 3.0,
+                                opacity: layer.opacity,
+                                region: [0.0, 0.0, 1.0, 1.0],
+                                person: layer.person.clone(),
+                                shape: Some(shape.clone()),
+                                shadow: true,
+                            });
+                        }
+                        layer.shape = Some(shape);
+                    }
                     layers.push(layer);
                 }
             }
@@ -863,20 +921,34 @@ pub mod compositor {
                 return;
             }
             let global_alpha = (layer.opacity * alpha_scale).clamp(0.0, 1.0);
+            if layer.shadow {
+                Self::draw_shadow(bgra, cw, layer, global_alpha);
+                return;
+            }
             match &layer.content {
                 CpuContent::Color(rgb) => {
                     let (r, g, b) = (((rgb >> 16) & 0xFF) as f32, ((rgb >> 8) & 0xFF) as f32, (rgb & 0xFF) as f32);
                     for y in y0..y1 {
                         for x in x0..x1 {
+                            let (ga, border) = shape_alpha_border(layer, x as f32 + 0.5, y as f32 + 0.5, global_alpha);
+                            if ga <= 0.0 {
+                                continue;
+                            }
                             let i = (y as usize * cw + x as usize) * 4;
-                            bgra[i] = (b * global_alpha + bgra[i] as f32 * (1.0 - global_alpha)).round().clamp(0.0, 255.0) as u8;
-                            bgra[i + 1] = (g * global_alpha + bgra[i + 1] as f32 * (1.0 - global_alpha)).round().clamp(0.0, 255.0) as u8;
-                            bgra[i + 2] = (r * global_alpha + bgra[i + 2] as f32 * (1.0 - global_alpha)).round().clamp(0.0, 255.0) as u8;
+                            bgra[i] = (b * ga + bgra[i] as f32 * (1.0 - ga)).round().clamp(0.0, 255.0) as u8;
+                            bgra[i + 1] = (g * ga + bgra[i + 1] as f32 * (1.0 - ga)).round().clamp(0.0, 255.0) as u8;
+                            bgra[i + 2] = (r * ga + bgra[i + 2] as f32 * (1.0 - ga)).round().clamp(0.0, 255.0) as u8;
+                            if border > 0.0 && let Some(shape) = &layer.shape {
+                                let (br, bg, bb) = (((shape.border_rgb >> 16) & 0xFF) as f32, ((shape.border_rgb >> 8) & 0xFF) as f32, (shape.border_rgb & 0xFF) as f32);
+                                bgra[i] = (bb * border + bgra[i] as f32 * (1.0 - border)).round().clamp(0.0, 255.0) as u8;
+                                bgra[i + 1] = (bg * border + bgra[i + 1] as f32 * (1.0 - border)).round().clamp(0.0, 255.0) as u8;
+                                bgra[i + 2] = (br * border + bgra[i + 2] as f32 * (1.0 - border)).round().clamp(0.0, 255.0) as u8;
+                            }
                         }
                     }
                 }
                 CpuContent::Text { text, size, rgb, bold } => {
-                    draw_text_into(bgra, cw, ch, layer.x, layer.y, layer.w, layer.h, text, *size, *rgb, *bold, global_alpha);
+                    draw_text_into(bgra, cw, ch, layer.x, layer.y, layer.w, layer.h, text, *size, *rgb, *bold, global_alpha, layer.shape.as_ref());
                 }
                 CpuContent::Frame(frame) => {
                     let Some(lock) = frame.lock_read() else { return };
@@ -886,6 +958,28 @@ pub mod compositor {
                         return;
                     };
                     Self::draw_frame(bgra, cw, ch, layer, frame, &lock, Some(&person_lock), global_alpha);
+                }
+            }
+        }
+
+        fn draw_shadow(bgra: &mut [u8], cw: usize, layer: &Layer, global_alpha: f32) {
+            let Some(shape) = &layer.shape else { return };
+            let x0 = layer.x.round().max(0.0) as i32;
+            let y0 = layer.y.round().max(0.0) as i32;
+            let ch = bgra.len() / (cw * 4);
+            let x1 = (layer.x + layer.w).round().min(cw as f32) as i32;
+            let y1 = (layer.y + layer.h).round().min(ch as f32) as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let sd = shape.sdf(x as f32 + 0.5, y as f32 + 0.5);
+                    let a = ((-sd) / shape.blur.max(1.0)).clamp(0.0, 1.0) * 0.45 * global_alpha;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let i = (y as usize * cw + x as usize) * 4;
+                    bgra[i] = (bgra[i] as f32 * (1.0 - a)).round() as u8;
+                    bgra[i + 1] = (bgra[i + 1] as f32 * (1.0 - a)).round() as u8;
+                    bgra[i + 2] = (bgra[i + 2] as f32 * (1.0 - a)).round() as u8;
                 }
             }
         }
@@ -934,7 +1028,8 @@ pub mod compositor {
                         let chan = |c: usize| bilinear(|x, y| y_plane.data[y * y_plane.stride + x * 4 + c] as f32, iw, ih, sx, sy);
                         (chan(2), chan(1), chan(0), chan(3))
                     };
-                    let mut alpha = global_alpha * (a / 255.0);
+                    let (shape_alpha, border_mix) = shape_alpha_border(layer, dx as f32 + 0.5, dy as f32 + 0.5, 1.0);
+                    let mut alpha = global_alpha * (a / 255.0) * shape_alpha;
                     if let Some(mask_lock) = person_lock
                         && let Some(mask_plane) = mask_lock.plane(0)
                     {
@@ -949,6 +1044,13 @@ pub mod compositor {
                     bgra[i] = (b * alpha + bgra[i] as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
                     bgra[i + 1] = (g * alpha + bgra[i + 1] as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
                     bgra[i + 2] = (r * alpha + bgra[i + 2] as f32 * (1.0 - alpha)).round().clamp(0.0, 255.0) as u8;
+                    if border_mix > 0.0 && let Some(shape) = &layer.shape {
+                        let ba = border_mix * global_alpha;
+                        let (br, bgc, bb) = (((shape.border_rgb >> 16) & 0xFF) as f32, ((shape.border_rgb >> 8) & 0xFF) as f32, (shape.border_rgb & 0xFF) as f32);
+                        bgra[i] = (bb * ba + bgra[i] as f32 * (1.0 - ba)).round().clamp(0.0, 255.0) as u8;
+                        bgra[i + 1] = (bgc * ba + bgra[i + 1] as f32 * (1.0 - ba)).round().clamp(0.0, 255.0) as u8;
+                        bgra[i + 2] = (br * ba + bgra[i + 2] as f32 * (1.0 - ba)).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
         }
@@ -1059,7 +1161,7 @@ pub mod compositor {
             } else {
                 (self.canvas.0 as f32, self.canvas.1 as f32)
             };
-            Layer { content: CpuContent::Frame(frame), x: 0.0, y: 0.0, w, h, opacity, region: [0.0, 0.0, 1.0, 1.0], person: None }
+            Layer { content: CpuContent::Frame(frame), x: 0.0, y: 0.0, w, h, opacity, region: [0.0, 0.0, 1.0, 1.0], person: None, shape: None, shadow: false }
         }
 
         pub fn render_preview_from_output(&mut self, output: &PixelBuffer, pw: u32, ph: u32) -> Option<PixelBuffer> {
@@ -1077,6 +1179,8 @@ pub mod compositor {
                 opacity: 1.0,
                 region: [0.0, 0.0, 1.0, 1.0],
                 person: None,
+                shape: None,
+                shadow: false,
             };
             self.render_canvas(Target::Preview(pw, ph), &[layer])
         }
@@ -1134,6 +1238,7 @@ pub mod compositor {
         rgb: u32,
         bold: bool,
         alpha: f32,
+        shape: Option<&ShapeFx>,
     ) {
         use ab_glyph::{Font as _, PxScale, ScaleFont as _};
         let Some(font) = system_font(bold) else { return };
@@ -1181,7 +1286,7 @@ pub mod compositor {
                         if ix < 0 || iy < 0 || ix as usize >= cw || iy as usize >= ch {
                             continue;
                         }
-                        let a = alpha * cov;
+                        let a = alpha * cov * shape.map_or(1.0, |s| s.alpha(px, py));
                         if a <= 0.0 {
                             continue;
                         }
@@ -1193,6 +1298,98 @@ pub mod compositor {
                 }
                 pen_x += scaled.h_advance(font.glyph_id(chr));
             }
+        }
+    }
+
+    /// Alfa de la forma en un punto y mezcla de borde (0 si no hay borde).
+    fn shape_alpha_border(layer: &Layer, px: f32, py: f32, global_alpha: f32) -> (f32, f32) {
+        let Some(shape) = &layer.shape else { return (global_alpha, 0.0) };
+        let sd = shape.sdf(px, py);
+        let border = if shape.border_width > 0.0 && sd < 0.0 {
+            (1.0 + sd / shape.border_width).clamp(0.0, 1.0) * global_alpha
+        } else {
+            0.0
+        };
+        (global_alpha * shape.alpha(px, py), border)
+    }
+
+    /// Forma de una fuente según sus efectos (None si no recorta ni sombrea).
+    fn shape_of(effects: &crate::config::Effects, x: f32, y: f32, w: f32, h: f32) -> Option<ShapeFx> {
+        use crate::config::Mask;
+        let border = effects.border_width.clamp(0.0, w.min(h) / 2.0);
+        if effects.mask == Mask::None && border <= 0.0 && !effects.shadow {
+            return None;
+        }
+        let radius = match effects.mask {
+            Mask::None => 0.0,
+            Mask::Rounded => effects.radius.max(0.0),
+            Mask::Circle => 1.0e6,
+        };
+        let (hw, hh) = if effects.mask == Mask::Circle {
+            let m = w.min(h) / 2.0;
+            (m, m)
+        } else {
+            (w / 2.0, h / 2.0)
+        };
+        Some(ShapeFx {
+            cx: x + w / 2.0,
+            cy: y + h / 2.0,
+            hw,
+            hh,
+            radius,
+            border_width: border,
+            border_rgb: effects.border_rgb,
+            blur: if effects.shadow { (w.min(h) * 0.05).clamp(6.0, 48.0) } else { 0.0 },
+        })
+    }
+
+
+    #[cfg(test)]
+    mod cpu_effects_tests {
+        use super::*;
+
+        fn solid_frame(w: u32, h: u32, bgra: [u8; 4]) -> PixelBuffer {
+            let pool = BufferPool::new(w, h, platform::cv::FORMAT_BGRA, ColorMatrix::Bt709).unwrap();
+            let mut frame = pool.next_mut().unwrap();
+            {
+                let mut lock = frame.lock().unwrap();
+                let plane = lock.plane_mut(0).unwrap();
+                for px in plane.data.chunks_exact_mut(4) {
+                    px.copy_from_slice(&bgra);
+                }
+            }
+            frame.into_shared()
+        }
+
+        #[test]
+        fn circle_mask_cuts_corners_and_border_paints_edge() {
+            let mut comp = Compositor::new(MetalResources);
+            comp.set_canvas(64, 64);
+            let mut scene = Scene::new("t");
+            let mut src = crate::config::Source::new(
+                "s",
+                SourceKind::Color { rgb: 0xFF0000 },
+                (64, 64),
+            );
+            src.effects.mask = crate::config::Mask::Circle;
+            src.effects.border_width = 4.0;
+            src.effects.border_rgb = 0x00FF00;
+            scene.sources.push(src);
+            let layers = comp.compose_at(&scene, 0, |_| None);
+            let frame = comp.render(&layers, Target::Program).unwrap();
+            // La salida es NV12: se lee el plano Y (luma).
+            let lock = frame.lock_read().unwrap();
+            let plane = lock.plane(0).unwrap();
+            let y_at = |x: usize, y: usize| plane.data[y * plane.stride + x];
+            // Esquina fuera del circulo: fondo negro (Y~16), no rojo (Y~63).
+            let corner = y_at(2, 2);
+            assert!(corner < 40, "corner should be cut: Y={corner}");
+            // Centro dentro: rojo de la fuente (Y~63).
+            let center = y_at(32, 32);
+            assert!((50..=80).contains(&center), "center should be red: Y={center}");
+            // Junto al borde superior del circulo manda el borde verde (Y~173).
+            let edge = y_at(32, 1);
+            assert!(edge > 120, "edge should show border green: Y={edge}");
         }
     }
 
@@ -1210,7 +1407,23 @@ pub mod compositor {
         None
     }
 
-    pub fn countdown_size(_countdown: &Countdown) -> Option<(f32, f32)> {
-        None
+    pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
+        // Mide con la misma fuente que rasteriza el texto CPU: el mayor
+        // ancho de las líneas y la altura de bloque (+ relleno si hay fondo).
+        use ab_glyph::{Font as _, PxScale, ScaleFont as _};
+        let bold = matches!(
+            countdown.style.weight,
+            crate::config::CountdownWeight::Bold | crate::config::CountdownWeight::Black
+        );
+        let font = system_font(bold)?;
+        let scaled = font.as_scaled(PxScale::from(countdown.style.size.max(4.0)));
+        let texts = countdown.layout_texts();
+        let width: f32 = texts
+            .iter()
+            .map(|line| line.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum::<f32>())
+            .fold(0.0f32, f32::max);
+        let pad = if countdown.style.background { countdown.style.bg_padding } else { 0.0 };
+        let height = texts.len() as f32 * countdown.style.size * 1.25;
+        Some(((width + 2.0 * pad).ceil(), (height + 2.0 * pad).ceil()))
     }
 }

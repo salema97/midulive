@@ -44,6 +44,16 @@ pub fn set_thread_qos(_qos: ThreadQos) -> bool {
     false
 }
 
+/// Memoria física total del sistema (para las capacidades que se anuncian
+/// a Twitch Enhanced): `hw.memsize` en macOS, `GlobalMemoryStatusEx` aquí.
+fn total_phys() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: la estructura sale inicializada con dwLength; la llamada solo escribe en ella.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    (status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
 /// Huella física del proceso. Stub: sin IOKit no hay equivalente sencillo.
 pub fn phys_footprint() -> Option<u64> {
     None
@@ -56,8 +66,13 @@ pub fn sysctl_string(_name: &str) -> Option<String> {
 }
 
 /// Clave `sysctl` numérica. Ver `sysctl_string`.
-pub fn sysctl_u64(_name: &str) -> Option<u64> {
-    None
+pub fn sysctl_u64(name: &str) -> Option<u64> {
+    match name {
+        "hw.memsize" => total_phys(),
+        "hw.pagesize" => Some(4096),
+        "vm.page_free_count" => total_phys().map(|total| total / 4096 / 2),
+        _ => None,
+    }
 }
 
 /// Si el proceso `pid` sigue vivo. Stub: pendiente de `OpenProcess` (M5);

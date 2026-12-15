@@ -28,6 +28,13 @@ use objc2_core_video::{
 };
 use std::ptr::NonNull;
 
+/// Formato BGRA de 32 bits (mismo valor que `kCVPixelFormatType_32BGRA`).
+pub const FORMAT_BGRA: u32 = kCVPixelFormatType_32BGRA;
+/// NV12 rango de vídeo (mismo valor que `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`).
+pub const FORMAT_NV12_VIDEO: u32 = objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+/// NV12 rango completo (mismo valor que `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`).
+pub const FORMAT_NV12_FULL: u32 = objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+
 /// CVPixelBuffer con conteo de referencias, compartible entre hilos.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelBuffer(pub CFRetained<CVPixelBuffer>);

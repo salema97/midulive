@@ -2406,7 +2406,7 @@ fn masks_sleep_only_when_all_views_are_covered() {
 #[test]
 fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use platform::cv::FORMAT_BGRA as kCVPixelFormatType_32BGRA;
 
     let size = (1280, 720);
     let mut scene = Scene::new("Captura compartida");
@@ -2446,7 +2446,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
 #[test]
 fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use platform::cv::FORMAT_BGRA as kCVPixelFormatType_32BGRA;
 
     let size = (128, 72);
     let mut scene = Scene::new("Cartela sobre vídeo");

@@ -197,15 +197,38 @@ impl MfEncoder {
             buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len)).map_err(err)?;
             let dst = std::slice::from_raw_parts_mut(ptr, total);
             let lock = frame.lock_read().ok_or("frame without read lock")?;
+            let (sw, sh) = (frame.width(), frame.height());
+            // El MFT exige exactamente el tamaño de sesión: si el frame viene
+            // de otro lienzo (multipista), se escala con vecino más cercano.
             for index in 0..2usize {
                 let Some(src) = lock.plane(index) else { return Err("NV12 frame without chroma plane".to_string()) };
                 let rows = if index == 0 { h } else { h / 2 };
                 let dest_start = if index == 0 { 0 } else { w * h };
+                let srows = if index == 0 { sh } else { sh / 2 };
+                let scols = if index == 0 { sw } else { sw / 2 };
+                let dcols = if index == 0 { w } else { w / 2 };
                 for row in 0..rows {
-                    let s = row * src.stride;
+                    let srow = (row * srows / rows.max(1)).min(srows.saturating_sub(1));
+                    let sbase = srow * src.stride;
                     let d = dest_start + row * w;
-                    let copy = w.min(src.data.len().saturating_sub(s));
-                    dst[d..d + copy].copy_from_slice(&src.data[s..s + copy]);
+                    if sw == w && index == 0 {
+                        let copy = w.min(src.data.len().saturating_sub(sbase));
+                        dst[d..d + copy].copy_from_slice(&src.data[sbase..sbase + copy]);
+                    } else {
+                        for col in 0..dcols {
+                            let scol = (col * scols / dcols.max(1)).min(scols.saturating_sub(1));
+                            let si = sbase + scol * (if index == 0 { 1 } else { 2 });
+                            if si < src.data.len() {
+                                dst[d + col * (if index == 0 { 1 } else { 2 })] = src.data[si];
+                            }
+                            if index == 1 {
+                                let si2 = si + 1;
+                                if si2 < src.data.len() {
+                                    dst[d + col * 2 + 1] = src.data[si2];
+                                }
+                            }
+                        }
+                    }
                 }
             }
             buffer.Unlock().map_err(err)?;

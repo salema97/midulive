@@ -20,11 +20,18 @@ fn err(code: windows::core::Error) -> String {
 
 pub struct AacEncoder {
     transform: IMFTransform,
-    pending: VecDeque<Vec<u8>>,
+    pending: VecDeque<(Vec<u8>, i64)>,
+    out_acc: i64,
+    out_rate: u32,
     last: Vec<u8>,
     expected: usize,
     next_pts: i64,
     duration: i64,
+    in_rate: u32,
+    src_rate: u32,
+    channels: usize,
+    in_buffer: Vec<f32>,
+    frame_samples: usize,
 }
 
 // SAFETY: el MFT se crea, se mueve una vez al hilo del mezclador y solo se
@@ -33,9 +40,16 @@ unsafe impl Send for AacEncoder {}
 
 impl AacEncoder {
     pub fn new(sample_rate: u32, rate: u32, channels: u32, frames_per_packet: u32, bitrate: u32) -> Result<Self, i32> {
-        Self::crear(sample_rate, rate, channels, bitrate).map(|transform| Self {
+        Self::crear(sample_rate, rate, channels, bitrate).map(|(transform, in_rate)| Self {
             transform,
+            in_rate,
+            src_rate: sample_rate,
+            channels: channels as usize,
+            in_buffer: Vec::new(),
+            frame_samples: frames_per_packet as usize * channels as usize,
             pending: VecDeque::new(),
+            out_acc: 0,
+            out_rate: rate,
             last: Vec::new(),
             expected: frames_per_packet as usize * channels as usize,
             next_pts: 0,
@@ -44,13 +58,14 @@ impl AacEncoder {
         .map_err(|_| -1)
     }
 
-    fn crear(sample_rate: u32, rate: u32, channels: u32, bitrate: u32) -> Res<IMFTransform> {
+    fn crear(_sample_rate: u32, rate: u32, channels: u32, bitrate: u32) -> Res<(IMFTransform, u32)> {
         // SAFETY: activación del encoder AAC del sistema y ajustes de tipos;
         // la MF copia los tipos al fijarlos. Los errores salen con etapa.
         unsafe {
             // La enumeración filtrada Float->AAC devuelve 0 en este sistema
             // aunque el MFT existe y anuncia Float: se busca por nombre en
             // la enumeración general de encoders de audio.
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, 0);
             let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count: u32 = 0;
@@ -81,18 +96,48 @@ impl AacEncoder {
             if let Ok(attrs) = transform.GetAttributes() {
                 let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             }
-            let output = transform.GetOutputAvailableType(0, 0).map_err(|e| format!("GetOutputAvailableType AAC: {e}"))?;
+            // El tipo de salida anunciado a la frecuencia pedida (el primero
+            // puede ser otro sample rate y SetOutputType lo rechaza).
+            let mut output = None;
+            for idx in 0..64u32 {
+                match transform.GetOutputAvailableType(0, idx) {
+                    Ok(ty) => {
+                        if ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map(|r| r == rate).unwrap_or(false) {
+                            output = Some(ty);
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let output = match output {
+                Some(ty) => ty,
+                None => transform.GetOutputAvailableType(0, 0).map_err(|e| format!("GetOutputAvailableType AAC: {e}"))?,
+            };
             output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| format!("output major: {e}"))?;
             output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).map_err(|e| format!("output subtype: {e}"))?;
             output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(|e| format!("output channels: {e}"))?;
             output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate).map_err(|e| format!("output sample rate: {e}"))?;
             output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate / 8).map_err(|e| format!("output bitrate: {e}"))?;
             transform.SetOutputType(0, &output, 0).map_err(|e| format!("SetOutputType AAC: {e}"))?;
-            let mut input = None;
-            for idx in 0..16u32 {
+            // Plantillas cerradas por (subtipo, frecuencia, canales): se elige
+            // la exacta Float/frecuencia de salida/canales sin modificarla
+            // (tocarla produce MF_E_INVALIDMEDIATYPE al fijarla).
+            let mut input: Option<IMFMediaType> = None;
+            let mut fallback: Option<IMFMediaType> = None;
+            for idx in 0..64u32 {
                 match transform.GetInputAvailableType(0, idx) {
                     Ok(ty) => {
-                        if ty.GetGUID(&MF_MT_SUBTYPE).map(|g| g == MFAudioFormat_Float).unwrap_or(false) {
+                        let is_float = ty.GetGUID(&MF_MT_SUBTYPE).map(|g| g == MFAudioFormat_Float).unwrap_or(false);
+                        if !is_float {
+                            continue;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(ty.clone());
+                        }
+                        let t_rate = ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0);
+                        let t_ch = ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0);
+                        if t_rate == rate && t_ch == channels {
                             input = Some(ty);
                             break;
                         }
@@ -100,15 +145,22 @@ impl AacEncoder {
                     Err(_) => break,
                 }
             }
-            let input = input.ok_or("AAC encoder has no Float input type")?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| format!("input major: {e}"))?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(|e| format!("input subtype: {e}"))?;
-            input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(|e| format!("input channels: {e}"))?;
-            input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate).map_err(|e| format!("input sample rate: {e}"))?;
+            let (input, in_rate) = match input {
+                Some(ty) => {
+                    let r = ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(rate);
+                    (ty, r)
+                }
+                None => {
+                    let ty = fallback.ok_or("AAC encoder has no Float input type")?;
+                    ty.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(|e| format!("input channels: {e}"))?;
+                    let r = ty.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(rate);
+                    (ty, r)
+                }
+            };
             transform.SetInputType(0, &input, 0).map_err(|e| format!("SetInputType float: {e}"))?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(|e| err(e))?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(|e| err(e))?;
-            Ok(transform)
+            Ok((transform, in_rate))
         }
     }
 
@@ -117,12 +169,56 @@ impl AacEncoder {
             return Err(-50); // paramErr, como AudioToolbox
         }
         self.feed(pcm).map_err(|_| -1)?;
-        self.last = self.pending.pop_front().unwrap_or_default();
+        // El MFT puede emitir paquetes menores que un frame AAC (512
+        // muestras a 44,1 kHz): se juntan hasta cubrir la duración de un
+        // paquete de `frames_per_packet`, que es lo que el mezclador espera.
+        self.last.clear();
+        while self.out_acc >= self.target_duration() {
+            let Some((packet, dur)) = self.pending.pop_front() else { break };
+            self.out_acc -= dur;
+            self.last.extend_from_slice(&packet);
+        }
         Ok((!self.last.is_empty()).then_some(self.last.as_slice()))
     }
 
     fn feed(&mut self, pcm: &[f32]) -> Res<()> {
         self.drain()?;
+        // El encoder MF emite un paquete por cada ProcessInput aunque le des
+        // menos muestras de las que dura un paquete AAC: hay que acumular
+        // hasta completar uno (a la frecuencia de entrada del MFT) y solo
+        // entonces alimentar. Así el reloj del mezclador (que espera un
+        // paquete por frame a la frecuencia de salida) no deriva.
+        let resampled: Vec<f32>;
+        let pcm: &[f32] = if self.in_rate != self.src_rate && self.src_rate > 0 {
+            let channels = self.channels.max(1);
+            let in_frames = pcm.len() / channels;
+            let out_frames = in_frames * self.in_rate as usize / self.src_rate as usize;
+            resampled = (0..out_frames)
+                .flat_map(|frame| {
+                    let pos = frame as f32 * self.src_rate as f32 / self.in_rate as f32;
+                    let (i0, frac) = (pos.floor() as usize, pos.fract());
+                    let i1 = (i0 + 1).min(in_frames - 1);
+                    (0..channels).map(move |c| {
+                        let a = pcm[i0 * channels + c];
+                        let b = pcm[i1 * channels + c];
+                        a + (b - a) * frac
+                    })
+                })
+                .collect();
+            &resampled
+        } else {
+            pcm
+        };
+        self.in_buffer.extend_from_slice(pcm);
+        while self.in_buffer.len() >= self.frame_samples {
+            let chunk: Vec<f32> = self.in_buffer.drain(..self.frame_samples).collect();
+            self.feed_chunk(&chunk)?;
+            self.drain()?;
+        }
+        Ok(())
+    }
+
+    fn feed_chunk(&mut self, pcm: &[f32]) -> Res<()> {
         // SAFETY: muestra propia con el bloque PCM copiado tal cual (f32 nativo).
         unsafe {
             let bytes = std::slice::from_raw_parts(pcm.as_ptr() as *const u8, pcm.len() * 4);
@@ -139,16 +235,15 @@ impl AacEncoder {
             sample.SetSampleDuration(self.duration).map_err(err)?;
             self.next_pts += self.duration;
             match self.transform.ProcessInput(0, &sample, 0) {
-                Ok(()) => {}
+                Ok(()) => Ok(()),
                 Err(e) if e.code().0 as u32 == 0xC00D_36B5 => {
                     // MF_E_NOTACCEPTING en este SDK: drenar y reintentar una vez.
                     self.drain()?;
-                    self.transform.ProcessInput(0, &sample, 0).map_err(|e| format!("AAC ProcessInput retry: {e}"))?;
+                    self.transform.ProcessInput(0, &sample, 0).map_err(|e| format!("AAC ProcessInput retry: {e}"))
                 }
-                Err(e) => return Err(format!("AAC ProcessInput: {e}")),
+                Err(e) => Err(format!("AAC ProcessInput: {e}")),
             }
         }
-        self.drain()
     }
 
     fn drain(&mut self) -> Res<()> {
@@ -179,10 +274,16 @@ impl AacEncoder {
                 let packet = strip_adts(raw).to_vec();
                 let _ = buffer.Unlock();
                 if !packet.is_empty() {
-                    self.pending.push_back(packet);
+                    let dur = done.GetSampleDuration().unwrap_or(0);
+                    self.out_acc += dur;
+                    self.pending.push_back((packet, dur));
                 }
             }
         }
+    }
+
+    fn target_duration(&self) -> i64 {
+        (self.frame_samples as i64 / self.channels.max(1) as i64 * 10_000_000) / self.out_rate.max(1) as i64
     }
 
     /// El codificador empieza de cero (lo que retenía se pierde).
@@ -190,6 +291,8 @@ impl AacEncoder {
         self.pending.clear();
         self.last.clear();
         self.next_pts = 0;
+        self.in_buffer.clear();
+        self.out_acc = 0;
         // SAFETY: FLUSH descarta el PCM retenido; el error se ignora porque
         // el siguiente bloque vuelve a drenar y realimentar el transform.
         let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };

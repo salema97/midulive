@@ -910,7 +910,10 @@ impl BrowserSource {
             } else {
                 url.to_string()
             };
-            return Some(format!("file://{path}"));
+            // file:/// en rutas absolutas Unix; en Windows la ruta lleva
+            // unidad (C:\...) y barras invertidas: file:///C:/...
+            let slashes = if path.starts_with('/') { "" } else { "/" };
+            return Some(format!("file://{slashes}{}", path.replace('\\', "/")));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
