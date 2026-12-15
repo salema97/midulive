@@ -9,12 +9,10 @@ publish = false
 [lib]
 name = "platform"
 
-[dependencies]
-log = "0.4.35"
-
 # Todo el FFI de este crate es de frameworks de Apple; en otras plataformas
 # los módulos están en stub (ver src/lib.rs) hasta que llegue su implementación.
 [target.'cfg(target_os = "macos")'.dependencies]
+log = "0.4.35"
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 libc = "0.2.191"

@@ -159,8 +159,12 @@ Verificado en `~/repositorios/omnibar-app` (`docs/quickstart.md`,
   de GPUI ejecuta `fxc.exe` (shaders HLSL/DXBC del renderer D3D11) y
   `rc.exe` por sí mismo. Lo adopta `.github/workflows/windows-check.yml`
   de este repo.
-- **Cross desde WSL con Docker xwin**: imagen `omnibar-xwin:latest`
-  (ya presente en esta máquina, con `cargo-xwin`, clang y `llvm-rc`).
+- **Cross desde WSL con Docker xwin (método local por defecto)**: imagen
+  `omnibar-xwin:latest` (ya presente en esta máquina, con `cargo-xwin`,
+  clang y `llvm-rc`). Comando usado para este repo (monta además `nasm`
+  extraído —la imagen no lo trae— porque `aws-lc-sys` llega vía el
+  `rustls` directo; alternativa futura: proveedor `ring`):
+  `docker run --rm -v "$PWD:/work" -v /opt/midulive-nasm:/opt/nasm:ro -e PATH="/opt/nasm:/usr/local/cargo/bin:$PATH" -w /work omnibar-xwin:latest cargo xwin check --target x86_64-pc-windows-msvc`.
   Ojo: GPUI exige shaders compilados con **`fxc.exe`** — la salida de
   DXC (DXIL) es incompatible. En cross se precompilan los `.cso` una vez
   en Windows y se pasan con `GPUI_SHADERS_DIR=<dir>` al contenedor.
