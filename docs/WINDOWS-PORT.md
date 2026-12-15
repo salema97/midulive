@@ -149,6 +149,28 @@ exista, nada de eso compila fuera de macOS.
   rápido, pero el build y la prueba reales son en Windows nativo (MSVC +
   SDK + WebView2 runtime). En esta máquina falta además el linker: no hay
   MinGW ni `cargo.exe` en el lado Windows (verificado).
+
+### Cómo lo hacíamos en omnibar-app (patrón a reutilizar)
+
+Verificado en `~/repositorios/omnibar-app` (`docs/quickstart.md`,
+`.github/workflows/ci.yml`, `scripts/build-windows.ps1`):
+
+- **CI en `windows-latest`**: toolchain MSVC real, donde el build script
+  de GPUI ejecuta `fxc.exe` (shaders HLSL/DXBC del renderer D3D11) y
+  `rc.exe` por sí mismo. Lo adopta `.github/workflows/windows-check.yml`
+  de este repo.
+- **Cross desde WSL con Docker xwin**: imagen `omnibar-xwin:latest`
+  (ya presente en esta máquina, con `cargo-xwin`, clang y `llvm-rc`).
+  Ojo: GPUI exige shaders compilados con **`fxc.exe`** — la salida de
+  DXC (DXIL) es incompatible. En cross se precompilan los `.cso` una vez
+  en Windows y se pasan con `GPUI_SHADERS_DIR=<dir>` al contenedor.
+- **Estructura por capas**: `crates/core` portable y testeable headless en
+  cualquier OS, `crates/service`, y el shell GPUI con dependencias
+  `cfg(windows)` (`windows` crate 0.101). En Midulive el equivalente
+  natural es el futuro núcleo neutro de M1 separado del shell.
+- **Empaquetado**: `build-windows.ps1` deja un zip portable
+  (exe + README + LICENSE) e Inno Setup (`packaging/*.iss`) compila el
+  instalador; MSIX con `AppxManifest.xml.template` si se publica en Store.
 - Ejecutar la `.exe` generada: copiar `target/release/midulive.exe` a
   `C:\…` y lanzarla desde Windows/Explorador; una binaria Linux o macOS no
   se ejecuta en Windows ni con Wine en este contexto.
