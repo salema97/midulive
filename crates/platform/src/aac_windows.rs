@@ -41,7 +41,7 @@ impl AacEncoder {
             next_pts: 0,
             duration: (frames_per_packet as i64 * 10_000_000) / sample_rate.max(1) as i64,
         })
-        .map_err(|e| { eprintln!("[aac] {e}"); -1 })
+        .map_err(|_| -1)
     }
 
     fn crear(sample_rate: u32, rate: u32, channels: u32, bitrate: u32) -> Res<IMFTransform> {
@@ -116,7 +116,7 @@ impl AacEncoder {
         if pcm.len() != self.expected {
             return Err(-50); // paramErr, como AudioToolbox
         }
-        self.feed(pcm).map_err(|e| { eprintln!("[aac] {e}"); -1 })?;
+        self.feed(pcm).map_err(|_| -1)?;
         self.last = self.pending.pop_front().unwrap_or_default();
         Ok((!self.last.is_empty()).then_some(self.last.as_slice()))
     }

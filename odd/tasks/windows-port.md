@@ -25,7 +25,7 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
   - Compositor stub: frames NV12 sintéticos en CPU (gradiente) para alimentar el pipeline sin GPU (M5) — el selftest no necesita fuentes reales.
   - Verificado en Windows: `--selftest --secs 5` contra mediamtx local publica RTMP (`live/selftest`, tracks H264+MPEG-4 Audio, destino Live ~236 kbps con el gradiente) y graba MP4 válido (avc1/avcC+mp4a/esds, ~150 KB en 5 s).
   - Pendiente dentro de M2: HEVC real (hvcC), `cpu_time_secs` real en Windows (hoy reloj de pared: marca 100%).
-- T4: M3a captura de pantalla DXGI en Windows. Linked S1. Status: done.
+- T4: M3a captura de pantalla DXGI en Windows. Linked S1. Status: done. M3b: camara MF (codigo; sin camara en esta maquina) + microfono y audio del sistema WASAPI verificados en vivo (niveles reales mic=0.49 sistema=1.0). Ventana (Graphics Capture) sigue pendiente (M3c).
   - `platform::capture` (Windows): enumeración DXGI de salidas (`list_displays`) y `DesktopCapture` (Desktop Duplication → staging → `PixelBuffer` BGRA en CPU). El hilo vive en el engine (`devices::ScreenCapture`): publica en el `FrameSlot`, respeta cancelación al soltar la sesión.
   - Verificado en Windows: `--selftest --list` enumera 2 pantallas 1920×1080; `--selftest --display` abre la captura («Captura DXGI en marcha: pantalla 0 1920x1080»), la fuente reporta Ok y RTMP sigue en Live. Matiz honesto: el compositor stub aún emite el gradiente sintético (ignora capas), así que el contenido grabado todavía no es la pantalla — eso es M5.
   - Pendiente M3b: cámara/micrófono (Media Foundation), audio del sistema (WASAPI), captura de ventana (Graphics Capture; hoy avisa y no captura), cursor en duplicación.

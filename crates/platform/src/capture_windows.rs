@@ -222,3 +222,475 @@ mod dxgi {
         }
     }
 }
+
+/// Cámara y micrófono con Media Foundation (solo Windows): enumeración de
+/// dispositivos y lectura con `IMFSourceReader`, convirtiendo cada muestra
+/// a lo que el engine ya entiende (BGRA para vídeo, f32 entrelazado para
+/// audio). El hilo de lectura vive en el engine (`devices`).
+#[cfg(windows)]
+pub use mf::{DeviceCapture, MediaDeviceDesc, list_media_devices};
+
+#[cfg(windows)]
+mod mf {
+    use crate::cv::{BufferPool, ColorMatrix, PixelBuffer};
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::core::{GUID, Interface};
+
+    pub struct MediaDeviceDesc {
+        pub id: String,
+        pub name: String,
+    }
+
+    fn err(stage: &str, e: windows::core::Error) -> String {
+        format!("{stage}: {e}")
+    }
+
+    fn startup() {
+        // SAFETY: MFStartup es contable por proceso; llamarlo por apertura
+        // mantiene el conteo sin emparejarshutdown en esta fase.
+        let _ = unsafe { MFStartup(MF_VERSION, 0) };
+    }
+
+    fn friendly_name(act: &IMFActivate) -> String {
+        // SAFETY: lectura de atributo de texto del activate que acabamos de enumerar.
+        unsafe {
+            let mut name = String::new();
+            if let Ok(len) = act.GetStringLength(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) {
+                let mut buf = vec![0u16; len as usize + 1];
+                let _ = act.GetString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut buf, None);
+                name = String::from_utf16_lossy(&buf).trim_matches('\0').to_string();
+            }
+            name
+        }
+    }
+
+    fn enum_devices(video: bool) -> Result<Vec<(IMFActivate, String)>, String> {
+        startup();
+        // SAFETY: enumeración de dispositivos del sistema; los activates se
+        // liberan con CoTaskMemFree tras clonar los que se quedan.
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 0).map_err(|e| err("MFCreateAttributes", e))?;
+            let attrs = attrs.ok_or("MFCreateAttributes returned null")?;
+            let kind = if video {
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID
+            } else {
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID
+            };
+            attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, kind).map_err(|e| err("device source type", e))?;
+            let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            MFEnumDeviceSources(&attrs, &mut activates, &mut count).map_err(|e| err("MFEnumDeviceSources", e))?;
+            if activates.is_null() || count == 0 {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for i in 0..count {
+                if let Some(act) = (*activates.add(i as usize)).clone() {
+                    let name = friendly_name(&act);
+                    out.push((act, name));
+                }
+            }
+            windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const core::ffi::c_void));
+            Ok(out)
+        }
+    }
+
+    pub fn list_media_devices(video: bool) -> Vec<MediaDeviceDesc> {
+        match enum_devices(video) {
+            Ok(devices) => devices
+                .into_iter()
+                .map(|(_, name)| MediaDeviceDesc { id: name.clone(), name })
+                .collect(),
+            Err(e) => {
+                eprintln!("[mf] list devices failed: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum VideoKind {
+        Yuy2,
+        Nv12,
+        Rgb24,
+    }
+
+    enum Kind {
+        Video { width: u32, height: u32, format: VideoKind, stride: i64 },
+        Audio { channels: usize, float: bool },
+    }
+
+    /// Lector abierto sobre un dispositivo (cámara o micrófono).
+    pub struct DeviceCapture {
+        reader: IMFSourceReader,
+        kind: Kind,
+    }
+
+    // SAFETY: la sesión se crea, se lee y se suelta en un solo hilo de captura.
+    unsafe impl Send for DeviceCapture {}
+
+    fn find_activate(video: bool, wanted: Option<&str>) -> Result<IMFActivate, String> {
+        let devices = enum_devices(video)?;
+        let found = devices
+            .iter()
+            .find(|(_, name)| wanted.is_none_or(|w| w.is_empty() || w == name))
+            .map(|(act, _)| act.clone())
+            .or_else(|| devices.first().map(|(act, _)| act.clone()));
+        found.ok_or_else(|| if video { "no camera found".to_string() } else { "no microphone found".to_string() })
+    }
+
+    fn open_reader(activate: &IMFActivate) -> Result<IMFSourceReader, String> {
+        // SAFETY: activación del origen y creación del lector sobre él.
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            startup();
+            let source: IMFMediaSource = activate.ActivateObject().map_err(|e| err("activate media source", e))?;
+            MFCreateSourceReaderFromMediaSource(&source, None).map_err(|e| err("MFCreateSourceReaderFromMediaSource", e))
+        }
+    }
+
+    impl DeviceCapture {
+        pub fn camera(name: Option<&str>) -> Result<Self, String> {
+            let activate = find_activate(true, name)?;
+            let reader = open_reader(&activate)?;
+            // SAFETY: se elige el primer tipo nativo que sabemos convertir
+            // (YUY2 > NV12 > RGB24) y se fija como tipo corriente.
+            let (mut chosen, mut kind) = (None, None);
+            unsafe {
+                for idx in 0..64u32 {
+                    let Ok(ty) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, idx) else { break };
+                    let Ok(subtype) = ty.GetGUID(&MF_MT_SUBTYPE) else { continue };
+                    let format = if subtype == MFVideoFormat_YUY2 {
+                        Some(VideoKind::Yuy2)
+                    } else if subtype == MFVideoFormat_NV12 {
+                        Some(VideoKind::Nv12)
+                    } else if subtype == MFVideoFormat_RGB24 {
+                        Some(VideoKind::Rgb24)
+                    } else {
+                        None
+                    };
+                    if let Some(format) = format {
+                        let size = ty.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                        let stride = ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32 as i64).unwrap_or(0);
+                        kind = Some(Kind::Video {
+                            width: (size >> 32) as u32,
+                            height: (size & 0xFFFF_FFFF) as u32,
+                            format,
+                            stride,
+                        });
+                        chosen = Some(ty);
+                        break;
+                    }
+                }
+                let Some(ty) = chosen else { return Err("camera offers no YUY2/NV12/RGB24 type".to_string()) };
+                reader
+                    .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &ty)
+                    .map_err(|e| err("SetCurrentMediaType camera", e))?;
+            }
+            Ok(Self { reader, kind: kind.expect("chosen sets kind") })
+        }
+
+        #[allow(dead_code)] // el micrófono en vivo va por WASAPI (ver `wasapi`)
+        pub fn microphone(name: Option<&str>) -> Result<Self, String> {
+            let activate = find_activate(false, name)?;
+            let reader = open_reader(&activate)?;
+            // SAFETY: se prefiere Float; si no, PCM de 16 bits (se convierte al leer).
+            let (mut chosen, mut kind) = (None, None);
+            unsafe {
+                for prefer_float in [true, false] {
+                    if chosen.is_some() {
+                        break;
+                    }
+                    for idx in 0..64u32 {
+                        let Ok(ty) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, idx) else { break };
+                        let Ok(subtype) = ty.GetGUID(&MF_MT_SUBTYPE) else { continue };
+                        let is_float = subtype == MFAudioFormat_Float;
+                        if is_float == prefer_float && (is_float || subtype == MFAudioFormat_PCM) {
+                            let channels = ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(1) as usize;
+                            kind = Some(Kind::Audio { channels: channels.max(1), float: is_float });
+                            chosen = Some(ty);
+                            break;
+                        }
+                    }
+                }
+                let Some(ty) = chosen else { return Err("microphone offers no Float/PCM16 type".to_string()) };
+                reader
+                    .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &ty)
+                    .map_err(|e| err("SetCurrentMediaType microphone", e))?;
+            }
+            Ok(Self { reader, kind: kind.expect("chosen sets kind") })
+        }
+
+        fn read_sample(&self, video: bool) -> Result<Option<IMFSample>, String> {
+            let stream = if video {
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32
+            } else {
+                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32
+            };
+            // SAFETY: ReadSample bloqueante del SDK; los punteros de salida
+            // son de la pila y el sample, si sale, es nuestro.
+            unsafe {
+                let (mut index, mut timestamp, mut sample, mut flags) = (0u32, 0i64, None::<IMFSample>, 0u32);
+                match self.reader.ReadSample(stream, 0, Some(&mut index), Some(&mut flags), Some(&mut timestamp), Some(&mut sample)) {
+                    Ok(()) => Ok(sample),
+                    Err(e) => {
+                        // Fin de stream: el llamante decide si reabre.
+                        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                            Ok(None)
+                        } else {
+                            Err(err("ReadSample", e))
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Siguiente frame de la cámara convertido a BGRA en CPU.
+        pub fn read_video_frame(&mut self) -> Result<Option<PixelBuffer>, String> {
+            let Kind::Video { width, height, format, stride } = self.kind else {
+                return Err("not a camera capture".to_string());
+            };
+            let Some(sample) = self.read_sample(true)? else { return Ok(None) };
+            let bytes = sample_bytes(&sample)?;
+            let mut pool = BufferPool::new(width, height, crate::cv::FORMAT_BGRA, ColorMatrix::Bt709)
+                .ok_or("cannot allocate BGRA frame")?;
+            let mut frame = pool.next_mut().ok_or("cannot allocate BGRA frame")?;
+            {
+                let mut lock = frame.lock().ok_or("BGRA frame without write lock")?;
+                let plane = lock.plane_mut(0).ok_or("BGRA frame without plane")?;
+                convert_video(&bytes, format, stride, width, height, plane.data, plane.stride);
+            }
+            let _ = &mut pool;
+            Ok(Some(frame.into_shared()))
+        }
+
+        /// Siguiente bloque del micrófono como f32 entrelazado `(muestras, canales)`.
+        pub fn read_audio(&mut self) -> Result<Option<(Vec<f32>, usize)>, String> {
+            let Kind::Audio { channels, float } = self.kind else {
+                return Err("not a microphone capture".to_string());
+            };
+            let Some(sample) = self.read_sample(false)? else { return Ok(None) };
+            let bytes = sample_bytes(&sample)?;
+            if float {
+                let samples: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                Ok(Some((samples, channels)))
+            } else {
+                let samples: Vec<f32> = bytes
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                    .collect();
+                Ok(Some((samples, channels)))
+            }
+        }
+    }
+
+    fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, String> {
+        // SAFETY: buffer contiguo del sample; Lock/UnLock emparejados y la
+        // copia sale antes de desbloquear.
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer().map_err(|e| err("ConvertToContiguousBuffer", e))?;
+            let (mut ptr, mut _max, mut cur) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+            buffer.Lock(&mut ptr, Some(&mut _max), Some(&mut cur)).map_err(|e| err("Lock sample", e))?;
+            let bytes = std::slice::from_raw_parts(ptr, cur as usize).to_vec();
+            let _ = buffer.Unlock();
+            Ok(bytes)
+        }
+    }
+
+    fn convert_video(src: &[u8], format: VideoKind, stride: i64, w: u32, h: u32, dst: &mut [u8], dst_stride: usize) {
+        let (w, h) = (w as usize, h as usize);
+        let row = if stride == 0 {
+            match format {
+                VideoKind::Yuy2 => w * 2,
+                VideoKind::Nv12 => w,
+                VideoKind::Rgb24 => w * 3,
+            }
+        } else {
+            stride.unsigned_abs() as usize
+        };
+        let flip = stride < 0;
+        let src_row = |y: usize| -> &[u8] {
+            let yy = if flip { h - 1 - y } else { y };
+            let start = yy * row;
+            let end = (start + row).min(src.len());
+            if start >= src.len() { &[] } else { &src[start..end] }
+        };
+        for y in 0..h {
+            let s = src_row(y);
+            let d = &mut dst[y * dst_stride..y * dst_stride + w * 4];
+            match format {
+                VideoKind::Yuy2 => {
+                    for x in 0..w {
+                        let base = (x / 2) * 4;
+                        if base + 3 >= s.len() && base + 1 >= s.len() {
+                            break;
+                        }
+                        let (y0, u, y1, v) = (s[base], s[base + 1], s[base + 2.min(s.len() - 1 - base)], s[base + 3.min(s.len() - 1 - base)]);
+                        let mut put = |i: usize, yv: u8| {
+                            let (r, g, b) = yuv601_to_rgb(yv, u, v);
+                            d[i * 4] = b;
+                            d[i * 4 + 1] = g;
+                            d[i * 4 + 2] = r;
+                            d[i * 4 + 3] = 255;
+                        };
+                        put(x, if x % 2 == 0 { y0 } else { y1 });
+                    }
+                }
+                VideoKind::Nv12 => {
+                    let uv = &src[w * h..];
+                    for x in 0..w {
+                        if x >= s.len() {
+                            break;
+                        }
+                        let uv_row = (y / 2) * w;
+                        let u = uv.get(uv_row + (x & !1)).copied().unwrap_or(128);
+                        let v = uv.get(uv_row + (x & !1) + 1).copied().unwrap_or(128);
+                        let (r, g, b) = yuv601_to_rgb(s[x], u, v);
+                        d[x * 4] = b;
+                        d[x * 4 + 1] = g;
+                        d[x * 4 + 2] = r;
+                        d[x * 4 + 3] = 255;
+                    }
+                }
+                VideoKind::Rgb24 => {
+                    for x in 0..w {
+                        let base = x * 3;
+                        if base + 2 >= s.len() {
+                            break;
+                        }
+                        d[x * 4] = s[base];
+                        d[x * 4 + 1] = s[base + 1];
+                        d[x * 4 + 2] = s[base + 2];
+                        d[x * 4 + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    fn yuv601_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+        let c = y as f32 - 16.0;
+        let d = u as f32 - 128.0;
+        let e = v as f32 - 128.0;
+        let clamp = |x: f32| x.round().clamp(0.0, 255.0) as u8;
+        (
+            clamp(1.164 * c + 1.596 * e),
+            clamp(1.164 * c - 0.813 * e - 0.391 * d),
+            clamp(1.164 * c + 2.018 * d),
+        )
+    }
+}
+
+/// Captura de audio con WASAPI (solo Windows): micrófono (endpoint de
+/// captura por defecto) y audio del sistema (loopback del endpoint de
+/// renderizado) comparten esta implementación en modo compartido.
+/// El formato es el de mezcla del endpoint (float o PCM16), a su frecuencia.
+#[cfg(windows)]
+pub use wasapi::WasapiCapture;
+
+#[cfg(windows)]
+mod wasapi {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::core::Interface;
+
+    pub struct WasapiCapture {
+        client: IAudioClient,
+        capture: IAudioCaptureClient,
+        channels: usize,
+        rate: u32,
+        float: bool,
+    }
+
+    // SAFETY: solo se usa desde el hilo de captura que lo abre (el engine).
+    unsafe impl Send for WasapiCapture {}
+
+    impl WasapiCapture {
+        pub fn microphone() -> Result<Self, String> {
+            Self::open(false)
+        }
+
+        pub fn system_audio() -> Result<Self, String> {
+            Self::open(true)
+        }
+
+        fn open(loopback: bool) -> Result<Self, String> {
+            // SAFETY: enumeración COM del endpoint por defecto del sistema y
+            // arranque del cliente en modo compartido; el buffer se lee con
+            // GetBuffer/ReleaseBuffer emparejados en `read_block`.
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+                let enumerator: IMMDeviceEnumerator =
+                    windows::Win32::System::Com::CoCreateInstance(&MMDeviceEnumerator, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER)
+                        .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+                let role = if loopback { eRender } else { eCapture };
+                let device = enumerator
+                    .GetDefaultAudioEndpoint(role, eConsole)
+                    .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+                let client: IAudioClient = device
+                    .Activate::<IAudioClient>(windows::Win32::System::Com::CLSCTX_ALL, None)
+                    .map_err(|e| format!("IAudioClient: {e}"))?;
+                let format = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
+                let (channels, rate, float) = (
+                    (*format).nChannels as usize,
+                    (*format).nSamplesPerSec,
+                    (*format).wFormatTag == 3, // WAVE_FORMAT_IEEE_FLOAT
+                );
+                let flags: u32 = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+                // Con el formato de mezcla explícito: NULL devuelve E_POINTER en este SDK.
+                let initialized = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, format, None);
+                CoTaskMemFree(Some(format as *const core::ffi::c_void));
+                initialized.map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
+                let capture: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService capture: {e}"))?;
+                client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
+                Ok(Self { client, capture, channels: channels.max(1), rate, float })
+            }
+        }
+
+        pub fn channels(&self) -> usize {
+            self.channels
+        }
+        pub fn rate(&self) -> u32 {
+            self.rate
+        }
+
+        /// Bloque siguiente de audio ya convertido a f32 entrelazado.
+        /// `None` si aún no hay paquete listo (reintentar en breve).
+        pub fn read_block(&mut self) -> Result<Option<(Vec<f32>, usize, u32)>, String> {
+            // SAFETY: el par GetBuffer/ReleaseBuffer cubre solo la lectura;
+            // la copia a Vec sale antes de liberar el buffer del cliente.
+            unsafe {
+                let packets = self.capture.GetNextPacketSize().map_err(|e| format!("GetNextPacketSize: {e}"))?;
+                if packets == 0 {
+                    return Ok(None);
+                }
+                let (mut data, mut frames, mut flags, mut _pos, mut _qpc) =
+                    (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64, 0u64);
+                self.capture
+                    .GetBuffer(&mut data, &mut frames, &mut flags, Some(&mut _pos), Some(&mut _qpc))
+                    .map_err(|e| format!("GetBuffer: {e}"))?;
+                let silent = flags & 0x2 != 0; // AUDCLNT_BUFFERFLAGS_SILENT
+                let count = frames as usize * self.channels;
+                let samples: Vec<f32> = if silent {
+                    vec![0.0; count]
+                } else if self.float {
+                    std::slice::from_raw_parts(data as *const f32, count).to_vec()
+                } else {
+                    std::slice::from_raw_parts(data as *const i16, count)
+                        .iter()
+                        .map(|&s| s as f32 / 32768.0)
+                        .collect()
+                };
+                let _ = self.capture.ReleaseBuffer(frames);
+                Ok(Some((samples, self.channels, self.rate)))
+            }
+        }
+    }
+}

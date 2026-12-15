@@ -238,16 +238,40 @@ pub mod devices {
         platform::capture::list_displays().first().map(|d| d.id).unwrap_or(0)
     }
 
+    #[cfg(not(windows))]
     pub fn list_cameras() -> Vec<DeviceInfo> {
         Vec::new()
     }
 
+    #[cfg(windows)]
+    pub fn list_cameras() -> Vec<DeviceInfo> {
+        platform::capture::list_media_devices(true)
+            .into_iter()
+            .map(|d| DeviceInfo { id: d.id, name: d.name })
+            .collect()
+    }
+
+    #[cfg(not(windows))]
     pub fn list_microphones() -> Vec<DeviceInfo> {
         Vec::new()
     }
 
+    #[cfg(windows)]
+    pub fn list_microphones() -> Vec<DeviceInfo> {
+        platform::capture::list_media_devices(false)
+            .into_iter()
+            .map(|d| DeviceInfo { id: d.id, name: d.name })
+            .collect()
+    }
+
+    #[cfg(not(windows))]
     pub fn default_microphone() -> Option<DeviceInfo> {
         None
+    }
+
+    #[cfg(windows)]
+    pub fn default_microphone() -> Option<DeviceInfo> {
+        list_microphones().into_iter().next()
     }
 
     /// El formato «AppleUSBAudioEngine:…» es de CoreAudio; sin él no hay nombre.
@@ -276,7 +300,7 @@ pub mod devices {
         pub fn start(
             target: ScreenTarget,
             slot: Option<Arc<FrameSlot>>,
-            _audio: Option<Arc<AudioInput>>,
+            audio: Option<Arc<AudioInput>>,
             _video: &VideoSettings,
             _active: Option<Arc<AtomicBool>>,
         ) -> Self {
@@ -322,6 +346,37 @@ pub mod devices {
                         return Self { cancelled, thread: thread.ok() };
                     }
                 }
+                if matches!(target, ScreenTarget::SystemAudio)
+                    && let Some(audio) = audio
+                {
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let flag = cancelled.clone();
+                    let thread = std::thread::Builder::new().name("midulive-wasapi-loopback".into()).spawn(move || {
+                        match platform::capture::WasapiCapture::system_audio() {
+                            Ok(mut capture) => {
+                                let mut first = true;
+                                while !flag.load(Ordering::Relaxed) {
+                                    match capture.read_block() {
+                                        Ok(Some((samples, channels, _rate))) => {
+                                            if first {
+                                                log::info!("Audio del sistema WASAPI en marcha");
+                                                first = false;
+                                            }
+                                            audio.push_interleaved(&samples, channels, None);
+                                        }
+                                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                                        Err(e) => {
+                                            log::warn!("Audio del sistema detenido: {e}");
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => log::warn!("No se pudo abrir el audio del sistema (WASAPI loopback): {e}"),
+                        }
+                    });
+                    return Self { cancelled, thread: thread.ok() };
+                }
                 if matches!(target, ScreenTarget::Window(_)) {
                     log::warn!("La captura de ventana en Windows llega con Graphics Capture (M3b); esta fuente no capturará nada");
                 }
@@ -329,7 +384,7 @@ pub mod devices {
             }
             #[cfg(not(windows))]
             {
-                let _ = (target, slot);
+                let _ = (target, slot, audio);
                 Self {}
             }
         }
@@ -347,24 +402,111 @@ pub mod devices {
 
     pub struct AvCapture {
         video: bool,
+        #[cfg(windows)]
+        cancelled: Arc<AtomicBool>,
+        #[cfg(windows)]
+        thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl AvCapture {
-        pub fn camera(_device_id: &str, _slot: Arc<FrameSlot>, _canvas: (u32, u32), _active: Arc<AtomicBool>) -> Self {
-            Self { video: true }
+        pub fn camera(device_id: &str, slot: Arc<FrameSlot>, _canvas: (u32, u32), _active: Arc<AtomicBool>) -> Self {
+            #[cfg(windows)]
+            {
+                use std::sync::atomic::Ordering;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let flag = cancelled.clone();
+                let wanted = device_id.to_string();
+                let thread = std::thread::Builder::new().name("midulive-mf-camera".into()).spawn(move || {
+                    match platform::capture::DeviceCapture::camera(Some(&wanted)) {
+                        Ok(mut capture) => {
+                            let mut first = true;
+                            while !flag.load(Ordering::Relaxed) {
+                                match capture.read_video_frame() {
+                                    Ok(Some(frame)) => {
+                                        if first {
+                                            log::info!("Captura de cámara MF en marcha: {wanted}");
+                                            first = false;
+                                        }
+                                        slot.publish(frame);
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        log::warn!("Captura de cámara detenida: {e}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => log::warn!("No se pudo abrir la cámara ({wanted}): {e}"),
+                    }
+                });
+                return Self { video: true, cancelled, thread: thread.ok() };
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (device_id, slot);
+                Self { video: true }
+            }
         }
 
-        pub fn microphone(_device_id: Option<&str>, _input: Arc<AudioInput>) -> Self {
-            Self { video: false }
+        pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>) -> Self {
+            #[cfg(windows)]
+            {
+                use std::sync::atomic::Ordering;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let flag = cancelled.clone();
+                let wanted = device_id.map(str::to_string);
+                let _ = &wanted;
+                let thread = std::thread::Builder::new().name("midulive-wasapi-microphone".into()).spawn(move || {
+                    match platform::capture::WasapiCapture::microphone() {
+                        Ok(mut capture) => {
+                            let mut first = true;
+                            while !flag.load(Ordering::Relaxed) {
+                                match capture.read_block() {
+                                    Ok(Some((samples, channels, _rate))) => {
+                                        if first {
+                                            log::info!("Micrófono WASAPI en marcha");
+                                            first = false;
+                                        }
+                                        input.push_interleaved(&samples, channels, None);
+                                    }
+                                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                                    Err(e) => {
+                                        log::warn!("Micrófono detenido: {e}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => log::warn!("No se pudo abrir el micrófono (WASAPI): {e}"),
+                    }
+                });
+                return Self { video: false, cancelled, thread: thread.ok() };
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (device_id, input);
+                Self { video: false }
+            }
         }
 
         pub fn is_camera(&self) -> bool {
             self.video
         }
 
-        /// Sin sesiones reales no hay nada que reabrir (M3: Media Foundation).
+        /// Sin vigilancia de dispositivos calientes todavía (M3b+): no se reabre solo.
         pub fn needs_restart(&self, _follow_default: bool) -> bool {
             false
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for AvCapture {
+        fn drop(&mut self) {
+            self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
