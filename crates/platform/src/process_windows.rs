@@ -7,6 +7,13 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+/// Ejecuta `work` y devuelve su resultado. Sin autoreleasepool en Windows:
+/// existe para que el llamante no cambie según la plataforma (en macOS sí
+/// drena los objetos Objective-C del bloque).
+pub fn with_autoreleasepool<R>(work: impl FnOnce() -> R) -> R {
+    work()
+}
+
 /// Lanza `work` en un hilo nuevo y se olvida de él (queda desatendido).
 pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
     // Si el sistema rechaza el hilo, el trabajo se pierde con el cierre:

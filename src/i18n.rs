@@ -77,12 +77,29 @@ macro_rules! trf {
 
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
+#[cfg(target_os = "macos")]
 fn system_prefers_english() -> bool {
     objc2::rc::autoreleasepool(|_| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();
         let codes: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
         prefers_english(codes.iter().map(String::as_str))
     })
+}
+
+/// Fuera de macOS no hay NSLocale: se lee el idioma del entorno
+/// (`LANGUAGE`, `LC_ALL`, `LANG`), que en Windows suele ser `es-ES`/`en-US`.
+#[cfg(not(target_os = "macos"))]
+fn system_prefers_english() -> bool {
+    let mut codes: Vec<String> = Vec::new();
+    for key in ["LANGUAGE", "LC_ALL", "LANG"] {
+        if let Some(value) = std::env::var_os(key) {
+            codes = value.to_string_lossy().split(':').map(str::to_string).collect();
+            if !codes.is_empty() {
+                break;
+            }
+        }
+    }
+    prefers_english(codes.iter().map(String::as_str))
 }
 
 fn prefers_english<'a>(codes: impl IntoIterator<Item = &'a str>) -> bool {

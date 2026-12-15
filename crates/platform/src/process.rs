@@ -6,6 +6,13 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 use std::ffi::CString;
 
+/// Ejecuta `work` dentro de un `autoreleasepool` y devuelve su resultado.
+/// Es el único punto por el que la app pide pools sin nombrar `objc2`
+/// (fuera de macOS es un no-op: ver `process_windows`).
+pub fn with_autoreleasepool<R>(work: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| work())
+}
+
 /// Ejecuta `work` en un hilo propio llamado `name` (con `autoreleasepool` y
 /// captura de pánicos). Si el sistema no puede crear más hilos, delega en la
 /// cola global de GCD para no perder el cierre de sesiones nativas ni bloquear

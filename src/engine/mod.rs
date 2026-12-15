@@ -2,8 +2,10 @@ pub mod audio;
 #[cfg(target_os = "macos")]
 pub mod browser;
 pub mod capture;
+#[cfg(target_os = "macos")]
 pub mod compositor;
 pub mod core;
+#[cfg(target_os = "macos")]
 pub mod devices;
 pub mod enhanced;
 pub mod flv;
@@ -146,5 +148,333 @@ pub mod segment {
         pub fn start(_input: Arc<FrameSlot>, fast: bool, _active: Arc<AtomicBool>) -> Self {
             Self { output: Arc::new(MaskedSlot::default()), fast }
         }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod devices {
+    use super::audio::AudioInput;
+    use super::capture::{DisplayRef, FrameSlot};
+    use crate::config::VideoSettings;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// Sin TCC en Windows: el permiso real llega con DXGI/Media Foundation
+    /// (M3); hasta entonces se anuncia concedido y no se captura nada.
+    pub fn screen_permission() -> bool {
+        true
+    }
+
+    pub fn request_screen_permission() -> bool {
+        true
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct DisplayInfo {
+        pub id: u32,
+        pub uuid: String,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct WindowInfo {
+        pub id: u32,
+        pub title: String,
+        pub app: String,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct DeviceInfo {
+        pub id: String,
+        pub name: String,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct ShareableContent {
+        pub displays: Vec<DisplayInfo>,
+        pub windows: Vec<WindowInfo>,
+    }
+
+    /// Enumeración DXGI/Media Foundation: llega en M3.
+    pub fn list_shareable() -> ShareableContent {
+        ShareableContent::default()
+    }
+
+    pub fn display_names() -> HashMap<u32, String> {
+        HashMap::new()
+    }
+
+    pub fn main_display_id() -> u32 {
+        0
+    }
+
+    pub fn list_cameras() -> Vec<DeviceInfo> {
+        Vec::new()
+    }
+
+    pub fn list_microphones() -> Vec<DeviceInfo> {
+        Vec::new()
+    }
+
+    pub fn default_microphone() -> Option<DeviceInfo> {
+        None
+    }
+
+    /// El formato «AppleUSBAudioEngine:…» es de CoreAudio; sin él no hay nombre.
+    pub fn name_from_unique_id(_id: &str) -> Option<String> {
+        None
+    }
+
+    pub fn set_hide_notifications(_on: bool) {}
+
+    #[derive(Clone, Debug)]
+    pub enum ScreenTarget {
+        Display { display: DisplayRef, cursor: bool },
+        Window(u32),
+        /// Sólo audio del sistema (vídeo mínimo descartado).
+        SystemAudio,
+    }
+
+    pub struct ScreenCapture;
+
+    impl ScreenCapture {
+        pub fn start(
+            _target: ScreenTarget,
+            _slot: Option<Arc<FrameSlot>>,
+            _audio: Option<Arc<AudioInput>>,
+            _video: &VideoSettings,
+            _active: Option<Arc<AtomicBool>>,
+        ) -> Self {
+            Self
+        }
+    }
+
+    pub struct AvCapture {
+        video: bool,
+    }
+
+    impl AvCapture {
+        pub fn camera(_device_id: &str, _slot: Arc<FrameSlot>, _canvas: (u32, u32), _active: Arc<AtomicBool>) -> Self {
+            Self { video: true }
+        }
+
+        pub fn microphone(_device_id: Option<&str>, _input: Arc<AudioInput>) -> Self {
+            Self { video: false }
+        }
+
+        pub fn is_camera(&self) -> bool {
+            self.video
+        }
+
+        /// Sin sesiones reales no hay nada que reabrir (M3: Media Foundation).
+        pub fn needs_restart(&self, _follow_default: bool) -> bool {
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod compositor {
+    use super::sys::PixelBuffer;
+    use crate::config::{ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, Scene, TwitchAlert};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    pub(crate) static MEASURE_METAL: AtomicBool = AtomicBool::new(false);
+    pub(crate) static METAL_NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SCALED_PREVIEWS: AtomicU64 = AtomicU64::new(0);
+
+    pub struct SourceFrame {
+        pub stamp: u64,
+        pub frame: PixelBuffer,
+        pub person: Option<PixelBuffer>,
+    }
+
+    /// Capa ya resuelta: opaca fuera de macOS (el stub no compone nada).
+    #[derive(Clone)]
+    pub struct Layer;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Target {
+        Program,
+        Preview(u32, u32),
+    }
+
+    /// Trabajo de GPU en curso: el stub nunca lo crea.
+    pub struct PendingRender;
+
+    pub struct TwitchLayers {
+        pub layers: Vec<Layer>,
+        /// Es una prueba del editor: sólo para el preview.
+        pub preview_only: bool,
+    }
+
+    /// Recursos GPU: en Windows llegan con D3D11/wgpu (M5). `Clone` como el
+    /// real (referencias compartidas a dispositivo y colas).
+    #[derive(Clone)]
+    pub struct MetalResources;
+
+    impl MetalResources {
+        pub fn prepare() -> Option<Self> {
+            Some(Self)
+        }
+    }
+
+    pub struct Compositor {
+        /// Tamaño nativo de cada fuente (según el último frame o recurso cargado).
+        pub native_sizes: HashMap<u64, (f32, f32)>,
+        /// Dónde queda la tarjeta del chat en el lienzo, ya reposada.
+        pub chat_rect: Option<(f32, f32, f32, f32)>,
+        sizes_changed: bool,
+    }
+
+    impl Compositor {
+        pub fn new(_metal: MetalResources) -> Self {
+            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false }
+        }
+
+        pub fn renderer(&self) -> super::gpu::Renderer {
+            super::gpu::Renderer::Metal { name: "Windows (stub)".to_string(), registry_id: 0 }
+        }
+
+        pub fn set_canvas(&mut self, _width: u32, _height: u32) {}
+        pub fn release_unused_pools(&mut self, _program: bool, _preview: bool) {}
+        pub fn finish_transition(&self) {}
+        pub fn share_images(&mut self, _other: &Compositor) {}
+        pub fn trim_hidden(&self, _now: std::time::Instant) {}
+        pub fn clear_images(&self) {}
+
+        pub fn retain_sources(&mut self, _keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {}
+
+        pub fn take_sizes_changed(&mut self) -> bool {
+            std::mem::take(&mut self.sizes_changed)
+        }
+
+        pub fn compose(&mut self, _scene: &Scene, _frame_for: impl FnMut(usize) -> Option<SourceFrame>) -> Vec<Layer> {
+            Vec::new()
+        }
+
+        pub fn compose_at(
+            &mut self,
+            _scene: &Scene,
+            _now_ms: u64,
+            _frame_for: impl FnMut(usize) -> Option<SourceFrame>,
+        ) -> Vec<Layer> {
+            Vec::new()
+        }
+
+        pub fn recycle_layers(&mut self, _layers: Vec<Layer>) {}
+        pub fn recycle_alert_layers(&mut self, _layers: Vec<Layer>) {}
+        pub fn poll_images(&self) {}
+        pub fn waiting_for_images(&self) -> bool {
+            false
+        }
+        pub fn has_fresh_images(&self) -> bool {
+            false
+        }
+        pub fn set_clock(&mut self, _tick: std::time::Instant) {}
+        pub fn animating(&self) -> bool {
+            false
+        }
+
+        pub fn update_feeds(&mut self, _messages: &Arc<Vec<ChatMessage>>, _live: bool) -> bool {
+            false
+        }
+
+        pub fn needs_chat_settle(&self) -> bool {
+            false
+        }
+
+        pub fn render(&mut self, _layers: &[Layer], _target: Target) -> Option<PixelBuffer> {
+            None
+        }
+
+        pub fn render_frame(
+            &mut self,
+            _layers: &[Layer],
+            _target: Target,
+            _preview_size: Option<(u32, u32)>,
+        ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+            None
+        }
+
+        pub fn submit_frame(
+            &mut self,
+            _layers: &[Layer],
+            _target: Target,
+            _preview_size: Option<(u32, u32)>,
+        ) -> Option<PendingRender> {
+            None
+        }
+
+        #[cfg(test)]
+        pub fn render_transition(
+            &mut self,
+            _first: &[Layer],
+            _second: Option<&[Layer]>,
+            _opacity: f32,
+            _target: Target,
+            _preview_size: Option<(u32, u32)>,
+        ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+            None
+        }
+
+        pub fn submit_transition(
+            &mut self,
+            _first: &[Layer],
+            _second: Option<&[Layer]>,
+            _opacity: f32,
+            _target: Target,
+            _preview_size: Option<(u32, u32)>,
+        ) -> Option<PendingRender> {
+            None
+        }
+
+        pub fn complete_render(&mut self, _pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+            None
+        }
+
+        pub fn full_layer(&self, _frame: PixelBuffer, _opacity: f32) -> Layer {
+            Layer
+        }
+
+        pub fn render_preview_from_output(&mut self, _output: &PixelBuffer, _pw: u32, _ph: u32) -> Option<PixelBuffer> {
+            None
+        }
+
+        pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}
+
+        pub fn take_twitch_layers(&mut self) -> Option<TwitchLayers> {
+            None
+        }
+
+        pub fn append_live_alert(&mut self, _layers: &mut Vec<Layer>) {}
+
+        pub fn needs_alert_variant(&self, _twitch_only: bool) -> bool {
+            false
+        }
+    }
+
+    /// GPUI puede leer directamente el programa: mismo umbral lineal que en macOS.
+    pub fn direct_preview(frame: &PixelBuffer, w: u32, h: u32) -> bool {
+        frame.width() * 4 <= w as usize * 5 && frame.height() * 4 <= h as usize * 5
+    }
+
+    /// Tamaño en píxeles de una imagen en disco: llega con el rasterizador de M5.
+    pub fn image_size(_path: &str) -> Option<(f32, f32)> {
+        None
+    }
+
+    pub fn chat_size(_chat: &ChatHighlight, _style: &ChatOverlayStyle, _max_width: f32) -> Option<(f32, f32)> {
+        None
+    }
+
+    pub fn countdown_size(_countdown: &Countdown) -> Option<(f32, f32)> {
+        None
     }
 }

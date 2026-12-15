@@ -25,9 +25,15 @@ pub mod aac;
 pub mod av;
 #[cfg(target_os = "macos")]
 pub mod capture;
+#[cfg(not(target_os = "macos"))]
+#[path = "capture_windows.rs"]
+pub mod capture;
 #[cfg(target_os = "macos")]
 pub mod cf;
 #[cfg(target_os = "macos")]
+pub mod cg;
+#[cfg(not(target_os = "macos"))]
+#[path = "cg_windows.rs"]
 pub mod cg;
 #[cfg(target_os = "macos")]
 pub mod ci;
@@ -46,6 +52,9 @@ pub mod fs;
 #[path = "fs_windows.rs"]
 pub mod fs;
 #[cfg(target_os = "macos")]
+pub mod input;
+#[cfg(not(target_os = "macos"))]
+#[path = "input_windows.rs"]
 pub mod input;
 #[cfg(target_os = "macos")]
 pub mod iokit;

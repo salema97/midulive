@@ -380,7 +380,14 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// Guarda un frame (NV12 o BGRA) como PNG.
+/// Guarda un frame (NV12 o BGRA) como PNG. Fuera de macOS el escritor es
+/// CoreImage (M5); aquí se avisa en vez de fallar en silencio.
+#[cfg(not(target_os = "macos"))]
+fn save_png(_frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
+    eprintln!("PNG no disponible en Windows todavía para {path}");
+}
+
+#[cfg(target_os = "macos")]
 fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
     let Some(frame) = frame else {
         eprintln!("sin frame para {path}");

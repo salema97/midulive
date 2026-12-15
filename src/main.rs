@@ -52,13 +52,20 @@ fn main() {
     if flag(&args, "--selftest") {
         // La prueba corre en un hilo; el principal atiende el run loop como en la app real
         // (AVFoundation lo necesita para entregar muestras).
-        std::thread::spawn(move || std::process::exit(selftest::run(&args)));
-        // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+        let selftest_thread = std::thread::spawn(move || std::process::exit(selftest::run(&args)));
+        // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock)
+        // y AVFoundation, run loop en el hilo principal: solo macOS. Fuera de
+        // macOS el hilo termina el proceso al acabar la prueba.
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+            }
+            objc2_core_foundation::CFRunLoop::run();
         }
-        objc2_core_foundation::CFRunLoop::run();
+        #[cfg(not(target_os = "macos"))]
+        let _ = selftest_thread.join();
         return;
     }
     ui::run();

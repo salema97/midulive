@@ -1784,12 +1784,19 @@ struct LiveActivity {
 
 impl LiveActivity {
     fn start(keep_display: bool) -> Self {
-        use objc2_foundation::{NSActivityOptions, ns_string};
-        let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
-        if keep_display {
-            options |= NSActivityOptions::IdleDisplaySleepDisabled;
-        }
-        let activity = platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"));
+        // La actividad de energía es de NSProcessInfo (macOS); fuera de macOS
+        // el token existe pero no registra nada hasta M5.
+        #[cfg(target_os = "macos")]
+        let activity = {
+            use objc2_foundation::{NSActivityOptions, ns_string};
+            let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
+            if keep_display {
+                options |= NSActivityOptions::IdleDisplaySleepDisabled;
+            }
+            platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let activity = platform::process::Activity::begin(0, "Grabación o transmisión en curso");
         Self { _activity: activity, keeps_display: keep_display }
     }
 }
@@ -1805,7 +1812,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if !inner.running.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(metal) = objc2::rc::autoreleasepool(|_| MetalResources::prepare()) {
+        if let Some(metal) = platform::process::with_autoreleasepool(|| MetalResources::prepare()) {
             break metal;
         }
         *inner.renderer.lock() = Renderer::Failed;
@@ -1861,7 +1868,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             || live_activity.as_ref().is_some_and(|a: &LiveActivity| a.keeps_display != keep_display)
         {
             // La nueva antes de soltar la anterior: el sistema no ve un hueco.
-            let next = objc2::rc::autoreleasepool(|_| any_live.then(|| LiveActivity::start(keep_display)));
+            let next = platform::process::with_autoreleasepool(|| any_live.then(|| LiveActivity::start(keep_display)));
             live_activity = next;
         }
         let now_ns = super::sys::now_ns();
@@ -1985,7 +1992,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 
         // Sin este pool, los objetos autoliberados de CoreImage (y con ellos los
         // frames que referencian) se acumularían para siempre en este hilo.
-        objc2::rc::autoreleasepool(|_| {
+        platform::process::with_autoreleasepool(|| {
             let wall_ms = crate::config::now_ms();
             enum Submitted {
                 None,

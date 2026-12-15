@@ -1,18 +1,37 @@
-//! Codificador de vídeo con VideoToolbox (H.264 / HEVC, hardware o software).
+//! Codificador de vídeo: VideoToolbox en macOS (H.264 / HEVC, hardware o
+//! software). Fuera de macOS solo están los tipos y el reloj de keyframes
+//! (lógica pura, misma en todas las plataformas) y un `VideoEncoder` stub
+//! cuyo `new` falla: el encoder real de Windows es Media Foundation (M2).
 
 use super::flv::{self, MediaPacket};
+#[cfg(target_os = "macos")]
 use super::sys::{BufferPool, ColorMatrix, PixelBuffer, as_cfdict, dict, set_bool};
+#[cfg(not(target_os = "macos"))]
+use super::sys::PixelBuffer;
 use crate::config::{EncoderKind, H264Profile, RateControl};
-use anyhow::{Result, bail};
+use anyhow::Result;
+#[cfg(target_os = "macos")]
+use anyhow::bail;
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFType};
+#[cfg(target_os = "macos")]
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC};
+#[cfg(target_os = "macos")]
 use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use parking_lot::Mutex;
+#[cfg(target_os = "macos")]
 use platform::cm::SampleBufferExt;
+#[cfg(target_os = "macos")]
 use platform::consts::*;
+#[cfg(target_os = "macos")]
 use platform::vt::CompressionSession;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::Ordering;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -136,6 +155,7 @@ impl KeyframeClock {
 }
 
 /// Lo que comparte el callback de VideoToolbox con el codificador.
+#[cfg(target_os = "macos")]
 struct CallbackCtx {
     sink: PacketSink,
     hevc: bool,
@@ -154,6 +174,7 @@ struct CallbackCtx {
 }
 
 /// La sesión de VideoToolbox en uso y lo que se averiguó al crearla.
+#[cfg(target_os = "macos")]
 struct Live {
     session: Arc<CompressionSession>,
     /// La sesión acepta `ConstantBitRate` (si no, va por bitrate medio con límites).
@@ -162,6 +183,7 @@ struct Live {
     hardware: Option<bool>,
 }
 
+#[cfg(target_os = "macos")]
 pub struct VideoEncoder {
     shared: Arc<Shared>,
     cfg: VideoEncoderConfig,
@@ -171,6 +193,7 @@ pub struct VideoEncoder {
 }
 
 /// Lo que comparte el codificador con el hilo que recrea su sesión.
+#[cfg(target_os = "macos")]
 struct Shared {
     live: Mutex<Live>,
     keyframes: Arc<KeyframeClock>,
@@ -191,22 +214,28 @@ struct Shared {
 }
 
 /// `kVTInvalidSessionErr`: la sesión ya no sirve (p. ej. el sistema reinició el Media Engine).
+#[cfg(target_os = "macos")]
 const INVALID_SESSION: i32 = -12903;
 /// `kVTVideoEncoderMalfunctionErr`.
+#[cfg(target_os = "macos")]
 const ENCODER_MALFUNCTION: i32 = -12911;
 /// Entre dos intentos de recrear la sesión.
+#[cfg(target_os = "macos")]
 const REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
 /// Una sesión que acepta frames pero no entrega nada durante este tiempo está
 /// colgada. Si dejan de enviarse frames más de la mitad, la cuenta vuelve a
 /// empezar (ver `stall_reference`).
+#[cfg(target_os = "macos")]
 const OUTPUT_STALL_NS: u64 = 3_000_000_000;
 
 /// Desde cuándo se cuenta el silencio del callback al enviar en `now` (el
 /// envío anterior fue en `previous`): tras un hueco de envíos, desde ahora.
+#[cfg(target_os = "macos")]
 fn stall_reference(now: u64, previous: u64, from: u64) -> u64 {
     if now.saturating_sub(previous) > OUTPUT_STALL_NS / 2 { now } else { from }
 }
 
+#[cfg(target_os = "macos")]
 fn hardware_code(hardware: Option<bool>) -> u8 {
     match hardware {
         None => 0,
@@ -216,6 +245,7 @@ fn hardware_code(hardware: Option<bool>) -> u8 {
 }
 
 /// Bitrate medio con un límite duro por ventana de 1 s.
+#[cfg(target_os = "macos")]
 fn set_average(s: &CompressionSession, bps: i32, rate_control: RateControl, real_time: bool) -> bool {
     let ok = s.set(kVTCompressionPropertyKey_AverageBitRate(), &CFNumber::new_i32(bps)) == 0;
     let factor = match (rate_control, real_time) {
@@ -231,6 +261,7 @@ fn set_average(s: &CompressionSession, bps: i32, rate_control: RateControl, real
 }
 
 /// Lo que VideoToolbox dice que usa de verdad la sesión.
+#[cfg(target_os = "macos")]
 fn using_hardware(s: &CompressionSession) -> Option<bool> {
     let value = s.get(kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder())?;
     value.downcast_ref::<CFBoolean>().map(|b| b.as_bool())
@@ -238,6 +269,7 @@ fn using_hardware(s: &CompressionSession) -> Option<bool> {
 
 /// Crea y configura una sesión que publica con `ctx`. Pasa a ser la vigente
 /// cuando se publica su generación (la devuelta) con [`install`].
+#[cfg(target_os = "macos")]
 fn open_session(cfg: &VideoEncoderConfig, input_size: (u32, u32), kbps: u32, ctx: &Arc<CallbackCtx>) -> Result<(Live, u64)> {
     let trace_timings = super::frame_timings_enabled();
     let start = trace_timings.then(std::time::Instant::now);
@@ -339,6 +371,7 @@ fn open_session(cfg: &VideoEncoderConfig, input_size: (u32, u32), kbps: u32, ctx
 }
 
 /// Hace vigente la sesión `live`: desde aquí se descarta lo que entregue la anterior.
+#[cfg(target_os = "macos")]
 fn install(shared: &Shared, ctx: &CallbackCtx, (live, generation): (Live, u64)) -> Live {
     let mut current = shared.live.lock();
     shared.hardware.store(hardware_code(live.hardware), Ordering::Relaxed);
@@ -351,6 +384,7 @@ fn install(shared: &Shared, ctx: &CallbackCtx, (live, generation): (Live, u64)) 
     std::mem::replace(&mut *current, live)
 }
 
+#[cfg(target_os = "macos")]
 impl VideoEncoder {
     pub fn new(cfg: &VideoEncoderConfig, sink: PacketSink) -> Result<Self> {
         Self::new_track(cfg, 0, (cfg.width, cfg.height), sink)
@@ -587,6 +621,7 @@ impl VideoEncoder {
 
 /// El primer envío puede inicializar el Media Engine incluso después de
 /// PrepareToEncodeFrames. Lo hacemos antes de publicar la sesión al compositor.
+#[cfg(target_os = "macos")]
 fn warm_up(session: &CompressionSession, (w, h): (u32, u32), fps: i32) {
     let frame = BufferPool::new(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709)
         .and_then(|pool| pool.next());
@@ -605,6 +640,7 @@ fn warm_up(session: &CompressionSession, (w, h): (u32, u32), fps: i32) {
 }
 
 /// Cada muestra codificada (o fallida) de VideoToolbox.
+#[cfg(target_os = "macos")]
 fn on_output(ctx: &CallbackCtx, generation: u64, sample: Result<&CMSampleBuffer, i32>) {
     if ctx.generation.load(Ordering::Acquire) != generation {
         return;
@@ -653,6 +689,7 @@ fn on_output(ctx: &CallbackCtx, generation: u64, sample: Result<&CMSampleBuffer,
     }
 }
 
+#[cfg(target_os = "macos")]
 fn time_ms(t: CMTime) -> i64 {
     if t.timescale <= 0 {
         return 0;
@@ -660,7 +697,80 @@ fn time_ms(t: CMTime) -> i64 {
     (t.value as i128 * 1000 / t.timescale as i128) as i64
 }
 
-#[cfg(test)]
+
+/// Stub fuera de macOS: sin VideoToolbox el encoder de Windows es Media
+/// Foundation (M2 del plan). `new` falla a propósito (nada de fingir que
+/// se emite); los contadores existen para que el llamante no cambie.
+#[cfg(not(target_os = "macos"))]
+pub struct VideoEncoder {
+    #[allow(dead_code)]
+    cfg: VideoEncoderConfig,
+    keyframes: Arc<KeyframeClock>,
+    bitrate_kbps: AtomicU32,
+    encoded: AtomicU64,
+    failed: AtomicU64,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl VideoEncoder {
+    pub fn new(cfg: &VideoEncoderConfig, _sink: PacketSink) -> Result<Self> {
+        Self::new_in_group(cfg, 0, (cfg.width, cfg.height), _sink, KeyframeClock::new())
+    }
+
+    pub fn new_track(cfg: &VideoEncoderConfig, track: u8, input_size: (u32, u32), sink: PacketSink) -> Result<Self> {
+        Self::new_in_group(cfg, track, input_size, sink, KeyframeClock::new())
+    }
+
+    pub fn new_in_group(
+        cfg: &VideoEncoderConfig,
+        _track: u8,
+        _input_size: (u32, u32),
+        _sink: PacketSink,
+        keyframes: Arc<KeyframeClock>,
+    ) -> Result<Self> {
+        let _ = (cfg, keyframes);
+        anyhow::bail!("VideoEncoder requires macOS for now (Windows Media Foundation encoder is milestone M2)")
+    }
+
+    pub fn hardware(&self) -> Option<bool> {
+        None
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_bitrate(&self, kbps: u32) -> bool {
+        self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+        true
+    }
+
+    pub fn request(&self, need: KeyframeNeed) {
+        self.keyframes.request(need);
+    }
+
+    #[cfg(test)]
+    pub fn encode(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64) -> bool {
+        let fps = self.cfg.fps.max(1);
+        let tick = FrameTick { index: pts_ms * u64::from(fps) / 1000, fps, align: 1 };
+        self.encode_at(frame, pts_ms, duration_ms, tick)
+    }
+
+    pub fn encode_at(&self, _frame: &PixelBuffer, _pts_ms: u64, _duration_ms: u64, _tick: FrameTick) -> bool {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    pub fn frames_encoded(&self) -> u64 {
+        self.encoded.load(Ordering::Relaxed)
+    }
+
+    pub fn frames_failed(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn warmup_never_publishes_a_sample_or_consumes_the_first_keyframe() {
     let cfg = VideoEncoderConfig {
@@ -683,7 +793,7 @@ fn warmup_never_publishes_a_sample_or_consumes_the_first_keyframe() {
     assert_eq!(packets[1].ts_ms, 123);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn encoders_emit_periodic_keyframes_in_media_time() {
     let pool = BufferPool::new(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709).unwrap();
@@ -705,7 +815,7 @@ fn encoders_emit_periodic_keyframes_in_media_time() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn a_lost_session_is_recreated_and_resumes_with_a_keyframe() {
     let cfg = VideoEncoderConfig {
@@ -740,7 +850,7 @@ fn a_lost_session_is_recreated_and_resumes_with_a_keyframe() {
     assert_eq!(frames.len(), 11);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn a_session_that_accepts_frames_but_never_answers_is_lost() {
     const S: u64 = 1_000_000_000;
@@ -758,7 +868,7 @@ fn a_session_that_accepts_frames_but_never_answers_is_lost() {
     assert!(!stalled(100 * S, 0, 0, 0));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[test]
 fn keyframes_align_across_tracks_and_recovery_waits_for_the_next_gop() {
     let open = |fps, keyframe_sec, clock: &Arc<KeyframeClock>| {
