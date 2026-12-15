@@ -566,6 +566,8 @@ pub mod compositor {
         Color(u32),
         Frame(PixelBuffer),
         Text { text: String, size: f32, rgb: u32, bold: bool },
+        /// Tarjeta con fondo redondeado y líneas ya resueltas (chat/alertas).
+        Card { bg: u32, bg_alpha: f32, radius: f32, pad: f32, lines: Vec<(String, f32, u32, bool)> },
     }
 
     /// Capa ya resuelta en CPU: contenido + rectángulo destino en el lienzo.
@@ -648,6 +650,10 @@ pub mod compositor {
         sizes_changed: bool,
         canvas: (u32, u32),
         images: HashMap<String, PixelBuffer>,
+        chat: Option<Arc<ChatHighlight>>,
+        feed_messages: Arc<Vec<crate::config::ChatMessage>>,
+        feed_live: bool,
+        alert: Option<Arc<crate::config::TwitchAlert>>,
     }
 
     /// Bilineal de un canal con función de acceso (x, y) ya acotada.
@@ -664,7 +670,7 @@ pub mod compositor {
 
     impl Compositor {
         pub fn new(_metal: MetalResources) -> Self {
-            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false, canvas: (0, 0), images: HashMap::new() }
+            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false, canvas: (0, 0), images: HashMap::new(), chat: None, feed_messages: Arc::new(Vec::new()), feed_live: false, alert: None }
         }
 
         pub fn renderer(&self) -> super::gpu::Renderer {
@@ -682,7 +688,8 @@ pub mod compositor {
             self.images.clear();
         }
 
-        pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, _chat: Option<Arc<ChatHighlight>>) {
+        pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, chat: Option<Arc<ChatHighlight>>) {
+            self.chat = chat;
             self.native_sizes.retain(|id, _| keep.contains_key(id));
         }
 
@@ -803,6 +810,62 @@ pub mod compositor {
                             shadow: false,
                         })
                     }
+                    SourceKind::Chat(style) => {
+                        let Some(chat) = self.chat.clone() else { continue };
+                        let (rect, lines, bg, bg_alpha) = chat_card_lines(&chat, style.size, layout.x, layout.y, layout.w, layout.h, self.canvas);
+                        self.chat_rect = Some(rect);
+                        Some(Layer {
+                            content: CpuContent::Card { bg, bg_alpha, radius: style.size * 0.35, pad: style.size * 0.4, lines },
+                            x: rect.0,
+                            y: rect.1,
+                            w: rect.2,
+                            h: rect.3,
+                            opacity: source.opacity,
+                            region: [0.0, 0.0, 1.0, 1.0],
+                            person: None,
+                            shape: None,
+                            shadow: false,
+                        })
+                    }
+                    SourceKind::ChatFeed(style) => {
+                        let (rect, lines) = chat_feed_lines(&self.feed_messages, style, layout.x, layout.y, layout.w, layout.h);
+                        let (bg, bg_alpha) = match style.background {
+                            crate::config::ChatBackground::None => (style.bg_rgb, 0.0),
+                            _ => (style.bg_rgb, style.bg_opacity),
+                        };
+                        (!lines.is_empty()).then(|| Layer {
+                            content: CpuContent::Card { bg, bg_alpha, radius: style.bg_radius, pad: style.size * 0.35, lines },
+                            x: rect.0,
+                            y: rect.1,
+                            w: rect.2,
+                            h: rect.3,
+                            opacity: source.opacity,
+                            region: [0.0, 0.0, 1.0, 1.0],
+                            person: None,
+                            shape: None,
+                            shadow: false,
+                        })
+                    }
+                    SourceKind::TwitchAlerts(style) => {
+                        let Some(alert) = self.alert.clone() else { continue };
+                        if !alert.test && !style.shows(alert.event) {
+                            None
+                        } else {
+                            let (rect, lines) = alert_card_lines(&alert, style, layout.x, layout.y, layout.w, layout.h);
+                            Some(Layer {
+                                content: CpuContent::Card { bg: style.bg_rgb, bg_alpha: style.bg_opacity, radius: style.size * 0.3, pad: style.size * 0.4, lines },
+                                x: rect.0,
+                                y: rect.1,
+                                w: rect.2,
+                                h: rect.3,
+                                opacity: source.opacity,
+                                region: [0.0, 0.0, 1.0, 1.0],
+                                person: None,
+                                shape: None,
+                                shadow: false,
+                            })
+                        }
+                    }
                     SourceKind::Text { text, size, rgb } => Some(Layer {
                         content: CpuContent::Text { text: text.clone(), size: *size, rgb: *rgb, bold: false },
                         x: rect.0,
@@ -873,8 +936,13 @@ pub mod compositor {
             false
         }
 
-        pub fn update_feeds(&mut self, _messages: &Arc<Vec<ChatMessage>>, _live: bool) -> bool {
-            false
+        pub fn update_feeds(&mut self, messages: &Arc<Vec<crate::config::ChatMessage>>, live: bool) -> bool {
+            let changed = live != self.feed_live || !Arc::ptr_eq(messages, &self.feed_messages);
+            if changed {
+                self.feed_messages = messages.clone();
+                self.feed_live = live;
+            }
+            changed
         }
 
         pub fn needs_chat_settle(&self) -> bool {
@@ -926,6 +994,39 @@ pub mod compositor {
                 return;
             }
             match &layer.content {
+                CpuContent::Card { bg, bg_alpha, radius, pad, lines } => {
+                    if *bg_alpha > 0.0 {
+                        let shape = ShapeFx {
+                            cx: layer.x + layer.w / 2.0,
+                            cy: layer.y + layer.h / 2.0,
+                            hw: layer.w / 2.0,
+                            hh: layer.h / 2.0,
+                            radius: *radius,
+                            border_width: 0.0,
+                            border_rgb: 0,
+                            blur: 0.0,
+                        };
+                        let (br, bgc, bb) = (((bg >> 16) & 0xFF) as f32, ((bg >> 8) & 0xFF) as f32, (bg & 0xFF) as f32);
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                let a = global_alpha * bg_alpha * shape.alpha(x as f32 + 0.5, y as f32 + 0.5);
+                                if a <= 0.0 {
+                                    continue;
+                                }
+                                let i = (y as usize * cw + x as usize) * 4;
+                                bgra[i] = (bb * a + bgra[i] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                                bgra[i + 1] = (bgc * a + bgra[i + 1] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                                bgra[i + 2] = (br * a + bgra[i + 2] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                    let mut cursor_y = layer.y + pad;
+                    for (text, size, rgb, bold) in lines {
+                        let line_h = size * 1.25;
+                        draw_text_into(bgra, cw, ch, layer.x + pad, cursor_y, (layer.w - 2.0 * pad).max(1.0), line_h, text, *size, *rgb, *bold, global_alpha, layer.shape.as_ref(), true);
+                        cursor_y += line_h;
+                    }
+                }
                 CpuContent::Color(rgb) => {
                     let (r, g, b) = (((rgb >> 16) & 0xFF) as f32, ((rgb >> 8) & 0xFF) as f32, (rgb & 0xFF) as f32);
                     for y in y0..y1 {
@@ -948,7 +1049,7 @@ pub mod compositor {
                     }
                 }
                 CpuContent::Text { text, size, rgb, bold } => {
-                    draw_text_into(bgra, cw, ch, layer.x, layer.y, layer.w, layer.h, text, *size, *rgb, *bold, global_alpha, layer.shape.as_ref());
+                    draw_text_into(bgra, cw, ch, layer.x, layer.y, layer.w, layer.h, text, *size, *rgb, *bold, global_alpha, layer.shape.as_ref(), false);
                 }
                 CpuContent::Frame(frame) => {
                     let Some(lock) = frame.lock_read() else { return };
@@ -1185,7 +1286,9 @@ pub mod compositor {
             self.render_canvas(Target::Preview(pw, ph), &[layer])
         }
 
-        pub fn set_twitch_alert(&mut self, _alert: Option<Arc<TwitchAlert>>) {}
+        pub fn set_twitch_alert(&mut self, alert: Option<Arc<TwitchAlert>>) {
+            self.alert = alert;
+        }
 
         pub fn take_twitch_layers(&mut self) -> Option<TwitchLayers> {
             None
@@ -1239,6 +1342,7 @@ pub mod compositor {
         bold: bool,
         alpha: f32,
         shape: Option<&ShapeFx>,
+        align_left: bool,
     ) {
         use ab_glyph::{Font as _, PxScale, ScaleFont as _};
         let Some(font) = system_font(bold) else { return };
@@ -1271,7 +1375,7 @@ pub mod compositor {
         );
         for (index, line) in lines.iter().enumerate() {
             let line_width = measure(line);
-            let mut pen_x = rx + ((rw - line_width) / 2.0).max(0.0);
+            let mut pen_x = if align_left { rx } else { rx + ((rw - line_width) / 2.0).max(0.0) };
             let baseline = block_top + index as f32 * line_height + size * 0.9;
             for chr in line.chars() {
                 let glyph = scaled.outline_glyph(ab_glyph::Glyph { id: font.glyph_id(chr), scale: scale.into(), position: ab_glyph::point(0.0, 0.0) });
@@ -1391,6 +1495,148 @@ pub mod compositor {
             let edge = y_at(32, 1);
             assert!(edge > 120, "edge should show border green: Y={edge}");
         }
+    }
+
+    /// Ancho de una línea con la fuente del sistema (0 si no hay fuente).
+    fn measure_text(text: &str, size: f32, bold: bool) -> f32 {
+        use ab_glyph::{Font as _,PxScale, ScaleFont as _};
+        let Some(font) = system_font(bold) else { return 0.0 };
+        let scaled = font.as_scaled(PxScale::from(size.max(4.0)));
+        text.chars().map(|c| scaled.h_advance(font.glyph_id(c))).sum()
+    }
+
+    fn wrap_text(text: &str, size: f32, bold: bool, max_w: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for paragraph in text.split('\n') {
+            let mut current = String::new();
+            for word in paragraph.split_whitespace() {
+                let candidate = if current.is_empty() { word.to_string() } else { format!("{current} {word}") };
+                if measure_text(&candidate, size, bold) <= max_w.max(1.0) || current.is_empty() {
+                    current = candidate;
+                } else {
+                    lines.push(std::mem::take(&mut current));
+                    current = word.to_string();
+                }
+            }
+            lines.push(current);
+        }
+        lines
+    }
+
+    /// Tarjeta del mensaje destacado: (rect colocado, líneas, fondo, alfa).
+    fn chat_card_lines(
+        chat: &ChatHighlight,
+        size: f32,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+        canvas: (u32, u32),
+    ) -> ((f32, f32, f32, f32), Vec<(String, f32, u32, bool)>, u32, f32) {
+        let pad = size * 0.4;
+        let wrap = sw.max(120.0);
+        let text_rgb = if chat.background.is_some() { chat.color } else { 0xFFFFFF };
+        let mut lines: Vec<(String, f32, u32, bool)> = Vec::new();
+        if !chat.name.is_empty() {
+            lines.push((chat.name.clone(), size * 0.75, chat.color, true));
+        }
+        for line in wrap_text(&chat.text, size, false, wrap - 2.0 * pad) {
+            lines.push((line, size, text_rgb, false));
+        }
+        let intrinsic_w = lines
+            .iter()
+            .map(|(text, s, _, b)| measure_text(text, *s, *b))
+            .fold(0.0f32, f32::max)
+            + 2.0 * pad;
+        let intrinsic_h = lines.iter().map(|(_, s, _, _)| s * 1.25).sum::<f32>() + 2.0 * pad;
+        let fit = (sw / intrinsic_w.max(1.0)).min(sh / intrinsic_h.max(1.0)).min(1.0);
+        let (w, h) = (intrinsic_w * fit, intrinsic_h * fit);
+        let (x, y) = if canvas.1 > canvas.0 {
+            (sx + (sw - w) / 2.0, sy + (sh - h) / 2.0)
+        } else {
+            (sx, sy + sh - h)
+        };
+        if fit < 1.0 {
+            for line in &mut lines {
+                line.1 *= fit;
+            }
+        }
+        let (bg, bg_alpha) = match chat.background {
+            Some(rgb) => (rgb, 0.95),
+            None => (0x1A1C22, 0.82),
+        };
+        ((x, y, w, h), lines, bg, bg_alpha)
+    }
+
+    /// Líneas del feed (los más recientes que caben), de abajo hacia arriba.
+    fn chat_feed_lines(
+        messages: &[crate::config::ChatMessage],
+        style: &crate::config::ChatFeed,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+    ) -> ((f32, f32, f32, f32), Vec<(String, f32, u32, bool)>) {
+        let pad = style.size * 0.35;
+        let inner_w = (sw - 2.0 * pad).max(1.0);
+        let line_h = style.size * 1.25;
+        let mut groups: Vec<Vec<(String, f32, u32, bool)>> = Vec::new();
+        let mut used_h = 2.0 * pad;
+        for message in messages.iter().rev() {
+            if !style.platforms.includes(message.platform) {
+                continue;
+            }
+            let content = &message.content;
+            let line_rgb = style.name_rgb.unwrap_or(content.color);
+            let combined = format!("{}: {}", content.name, content.text);
+            let wrapped = wrap_text(&combined, style.size, false, inner_w);
+            let group_h = wrapped.len() as f32 * line_h + style.gap;
+            if used_h + group_h > sh && !groups.is_empty() {
+                break;
+            }
+            used_h += group_h;
+            groups.push(
+                wrapped
+                    .into_iter()
+                    .map(|text| (text, style.size, if style.name_rgb.is_some() { line_rgb } else { style.rgb }, false))
+                    .collect(),
+            );
+        }
+        groups.reverse();
+        let lines: Vec<(String, f32, u32, bool)> = groups.into_iter().flatten().collect();
+        ((sx, sy + sh - used_h, sw, used_h), lines)
+    }
+
+    /// Tarjeta centrada de una alerta de Twitch.
+    fn alert_card_lines(
+        alert: &crate::config::TwitchAlert,
+        style: &crate::config::TwitchAlertStyle,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+    ) -> ((f32, f32, f32, f32), Vec<(String, f32, u32, bool)>) {
+        let pad = style.size * 0.4;
+        let mut lines: Vec<(String, f32, u32, bool)> = Vec::new();
+        if !alert.name.is_empty() {
+            lines.push((alert.name.clone(), style.size * 0.8, alert.color, true));
+        }
+        for line in wrap_text(&alert.title, style.size, true, (sw - 2.0 * pad).max(1.0)) {
+            lines.push((line, style.size, style.rgb, true));
+        }
+        if !alert.text.is_empty() {
+            for line in wrap_text(&alert.text, style.size * 0.7, false, (sw - 2.0 * pad).max(1.0)) {
+                lines.push((line, style.size * 0.7, style.rgb, false));
+            }
+        }
+        let w = (lines
+            .iter()
+            .map(|(text, s, _, b)| measure_text(text, *s, *b))
+            .fold(0.0f32, f32::max)
+            + 2.0 * pad)
+            .min(sw.max(1.0));
+        let h = lines.iter().map(|(_, s, _, _)| s * 1.25).sum::<f32>() + 2.0 * pad;
+        ((sx + (sw - w) / 2.0, sy + (sh - h) / 2.0, w, h), lines)
     }
 
     /// GPUI puede leer directamente el programa: mismo umbral lineal que en macOS.

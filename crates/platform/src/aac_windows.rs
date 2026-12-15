@@ -18,6 +18,22 @@ fn err(code: windows::core::Error) -> String {
     format!("Media Foundation AAC: {code}")
 }
 
+
+fn variant_ui4(value: u32) -> windows::Win32::System::Variant::VARIANT {
+    use windows::Win32::System::Variant::{VT_UI4, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0};
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
+            }),
+        },
+    }
+}
+
 pub struct AacEncoder {
     transform: IMFTransform,
     pending: VecDeque<(Vec<u8>, i64)>,
@@ -96,6 +112,12 @@ impl AacEncoder {
             if let Ok(attrs) = transform.GetAttributes() {
                 let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             }
+            // El tipo de medio solo no fija el bitrate en este encoder: hay
+            // que decirlo por CODECAPI (CBR + tasa media), como en vídeo.
+            if let Ok(api) = transform.cast::<ICodecAPI>() {
+                let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &variant_ui4(eAVEncCommonRateControlMode_CBR.0 as u32));
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_ui4(bitrate / channels.max(1)));
+            }
             // El tipo de salida anunciado a la frecuencia pedida (el primero
             // puede ser otro sample rate y SetOutputType lo rechaza).
             let mut output = None;
@@ -169,9 +191,16 @@ impl AacEncoder {
             return Err(-50); // paramErr, como AudioToolbox
         }
         self.feed(pcm).map_err(|_| -1)?;
-        // El MFT puede emitir paquetes menores que un frame AAC (512
-        // muestras a 44,1 kHz): se juntan hasta cubrir la duración de un
-        // paquete de `frames_per_packet`, que es lo que el mezclador espera.
+        // A 48 kHz el MFT ya emite paquetes de 1024 muestras (este es el
+        // camino que el mezclador espera tal cual). A otras tasas emite
+        // paquetes de 512: se juntan hasta cubrir la duración de un
+        // paquete de `frames_per_packet` antes de devolverlo. (No se usa
+        // la duración reportada para decidir a 48 kHz: MF la da partida.)
+        if self.out_rate == 48_000 {
+            self.last = self.pending.pop_front().map(|(packet, _)| packet).unwrap_or_default();
+            self.out_acc = 0;
+            return Ok((!self.last.is_empty()).then_some(self.last.as_slice()));
+        }
         self.last.clear();
         while self.out_acc >= self.target_duration() {
             let Some((packet, dur)) = self.pending.pop_front() else { break };
