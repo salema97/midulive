@@ -199,17 +199,43 @@ pub mod devices {
         pub windows: Vec<WindowInfo>,
     }
 
-    /// Enumeración DXGI/Media Foundation: llega en M3.
+    #[cfg(not(windows))]
     pub fn list_shareable() -> ShareableContent {
         ShareableContent::default()
     }
 
+    /// Enumeración real por DXGI (M3): el id es el índice de salida y el
+    /// UUID viaja como el id en texto (las fuentes guardadas sin UUID se
+    /// reconocen por id, igual que las antiguas en macOS).
+    #[cfg(windows)]
+    pub fn list_shareable() -> ShareableContent {
+        ShareableContent {
+            displays: platform::capture::list_displays()
+                .into_iter()
+                .map(|d| DisplayInfo { id: d.id, uuid: d.id.to_string(), width: d.width, height: d.height })
+                .collect(),
+            windows: Vec::new(),
+        }
+    }
+
+    #[cfg(not(windows))]
     pub fn display_names() -> HashMap<u32, String> {
         HashMap::new()
     }
 
+    #[cfg(windows)]
+    pub fn display_names() -> HashMap<u32, String> {
+        platform::capture::list_displays().into_iter().map(|d| (d.id, d.name)).collect()
+    }
+
+    #[cfg(not(windows))]
     pub fn main_display_id() -> u32 {
         0
+    }
+
+    #[cfg(windows)]
+    pub fn main_display_id() -> u32 {
+        platform::capture::list_displays().first().map(|d| d.id).unwrap_or(0)
     }
 
     pub fn list_cameras() -> Vec<DeviceInfo> {
@@ -239,17 +265,83 @@ pub mod devices {
         SystemAudio,
     }
 
-    pub struct ScreenCapture;
+    pub struct ScreenCapture {
+        #[cfg(windows)]
+        cancelled: Arc<AtomicBool>,
+        #[cfg(windows)]
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
 
     impl ScreenCapture {
         pub fn start(
-            _target: ScreenTarget,
-            _slot: Option<Arc<FrameSlot>>,
+            target: ScreenTarget,
+            slot: Option<Arc<FrameSlot>>,
             _audio: Option<Arc<AudioInput>>,
             _video: &VideoSettings,
             _active: Option<Arc<AtomicBool>>,
         ) -> Self {
-            Self
+            #[cfg(windows)]
+            {
+                use std::sync::atomic::Ordering;
+                if let ScreenTarget::Display { display, .. } = &target {
+                    let display_id = match display {
+                        super::capture::DisplayRef::Id(id) => *id,
+                        super::capture::DisplayRef::Uuid(uuid) => uuid.parse().unwrap_or(0),
+                    };
+                    if let Some(slot) = slot {
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        let flag = cancelled.clone();
+                        let thread = std::thread::Builder::new().name("midulive-dxgi-capture".into()).spawn(move || {
+                            match platform::capture::DesktopCapture::new(display_id) {
+                                Ok(mut capture) => {
+                                    let mut first = true;
+                                    while !flag.load(Ordering::Relaxed) {
+                                        match capture.next_frame(100) {
+                                            Ok(Some(frame)) => {
+                                                if first {
+                                                    log::info!(
+                                                        "Captura DXGI en marcha: pantalla {display_id} {}x{}",
+                                                        capture.width(),
+                                                        capture.height()
+                                                    );
+                                                    first = false;
+                                                }
+                                                slot.publish(frame);
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                log::warn!("Captura DXGI detenida ({e})");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => log::warn!("No se pudo abrir la captura DXGI de la pantalla {display_id}: {e}"),
+                            }
+                        });
+                        return Self { cancelled, thread: thread.ok() };
+                    }
+                }
+                if matches!(target, ScreenTarget::Window(_)) {
+                    log::warn!("La captura de ventana en Windows llega con Graphics Capture (M3b); esta fuente no capturará nada");
+                }
+                Self { cancelled: Arc::new(AtomicBool::new(true)), thread: None }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (target, slot);
+                Self {}
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ScreenCapture {
+        fn drop(&mut self) {
+            self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 
