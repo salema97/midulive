@@ -279,7 +279,7 @@ pub mod devices {
 
 #[cfg(not(target_os = "macos"))]
 pub mod compositor {
-    use super::sys::PixelBuffer;
+    use super::sys::{BufferPool, ColorMatrix, PixelBuffer};
     use crate::config::{ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, Scene, TwitchAlert};
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -305,8 +305,11 @@ pub mod compositor {
         Preview(u32, u32),
     }
 
-    /// Trabajo de GPU en curso: el stub nunca lo crea.
-    pub struct PendingRender;
+    /// Trabajo en curso: en el stub guarda el frame ya compuesto en CPU.
+    pub struct PendingRender {
+        frame: Option<PixelBuffer>,
+        preview: Option<PixelBuffer>,
+    }
 
     pub struct TwitchLayers {
         pub layers: Vec<Layer>,
@@ -331,18 +334,19 @@ pub mod compositor {
         /// Dónde queda la tarjeta del chat en el lienzo, ya reposada.
         pub chat_rect: Option<(f32, f32, f32, f32)>,
         sizes_changed: bool,
+        canvas: (u32, u32),
     }
 
     impl Compositor {
         pub fn new(_metal: MetalResources) -> Self {
-            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false }
+            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false, canvas: (0, 0) }
         }
 
         pub fn renderer(&self) -> super::gpu::Renderer {
             super::gpu::Renderer::Metal { name: "Windows (stub)".to_string(), registry_id: 0 }
         }
 
-        pub fn set_canvas(&mut self, _width: u32, _height: u32) {}
+        pub fn set_canvas(&mut self, width: u32, height: u32) { self.canvas = (width, height); }
         pub fn release_unused_pools(&mut self, _program: bool, _preview: bool) {}
         pub fn finish_transition(&self) {}
         pub fn share_images(&mut self, _other: &Compositor) {}
@@ -390,26 +394,52 @@ pub mod compositor {
             false
         }
 
-        pub fn render(&mut self, _layers: &[Layer], _target: Target) -> Option<PixelBuffer> {
-            None
+        pub fn render(&mut self, _layers: &[Layer], target: Target) -> Option<PixelBuffer> {
+            self.make_frame(target)
+        }
+
+        /// Frame sintético NV12 en CPU (gradiente) del tamaño del destino:
+        /// sin GPU todavía (M5) el pipeline necesita frames reales para
+        /// llegar al encoder; las capas se ignoran de momento.
+        fn make_frame(&self, target: Target) -> Option<PixelBuffer> {
+            let (w, h) = match target {
+                Target::Program => {
+                    if self.canvas == (0, 0) { (1280, 720) } else { self.canvas }
+                }
+                Target::Preview(w, h) => (w.max(16), h.max(16)),
+            };
+            let pool = BufferPool::new(w, h, platform::cv::FORMAT_NV12_VIDEO, ColorMatrix::Bt709)?;
+            let mut frame = pool.next_mut()?;
+            let mut lock = frame.lock()?;
+            let luma = lock.plane_mut(0)?;
+            for y in 0..luma.height {
+                let row = &mut luma.data[y * luma.stride..(y + 1) * luma.stride];
+                for (x, px) in row.iter_mut().take(luma.width).enumerate() {
+                    *px = 16 + (x * 200 / luma.width.max(1)) as u8;
+                }
+            }
+            if let Some(chroma) = lock.plane_mut(1) {
+                chroma.data.fill(128);
+            }
+            Some(frame.into_shared())
         }
 
         pub fn render_frame(
             &mut self,
             _layers: &[Layer],
-            _target: Target,
+            target: Target,
             _preview_size: Option<(u32, u32)>,
         ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-            None
+            self.make_frame(target).map(|frame| (frame, None))
         }
 
         pub fn submit_frame(
             &mut self,
             _layers: &[Layer],
-            _target: Target,
+            target: Target,
             _preview_size: Option<(u32, u32)>,
         ) -> Option<PendingRender> {
-            None
+            self.make_frame(target).map(|frame| PendingRender { frame: Some(frame), preview: None })
         }
 
         #[cfg(test)]
@@ -435,8 +465,8 @@ pub mod compositor {
             None
         }
 
-        pub fn complete_render(&mut self, _pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-            None
+        pub fn complete_render(&mut self, mut pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+            Some((pending.frame.take()?, pending.preview.take()))
         }
 
         pub fn full_layer(&self, _frame: PixelBuffer, _opacity: f32) -> Layer {

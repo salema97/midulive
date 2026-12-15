@@ -698,13 +698,21 @@ fn time_ms(t: CMTime) -> i64 {
 }
 
 
-/// Stub fuera de macOS: sin VideoToolbox el encoder de Windows es Media
-/// Foundation (M2 del plan). `new` falla a propósito (nada de fingir que
-/// se emite); los contadores existen para que el llamante no cambie.
+/// Fuera de macOS: encoder real con Media Foundation en Windows (M2) y
+/// fallo explícito en el resto (sin VideoToolbox ni Media Foundation el
+/// encoder no existe; nada de fingir que se emite).
 #[cfg(not(target_os = "macos"))]
 pub struct VideoEncoder {
     #[allow(dead_code)]
     cfg: VideoEncoderConfig,
+    #[cfg(windows)]
+    encoder: parking_lot::Mutex<platform::vt::MfEncoder>,
+    #[cfg(windows)]
+    sink: PacketSink,
+    #[cfg(windows)]
+    track: u8,
+    #[cfg(windows)]
+    last_config: Mutex<Vec<u8>>,
     keyframes: Arc<KeyframeClock>,
     bitrate_kbps: AtomicU32,
     encoded: AtomicU64,
@@ -713,26 +721,58 @@ pub struct VideoEncoder {
 
 #[cfg(not(target_os = "macos"))]
 impl VideoEncoder {
-    pub fn new(cfg: &VideoEncoderConfig, _sink: PacketSink) -> Result<Self> {
-        Self::new_in_group(cfg, 0, (cfg.width, cfg.height), _sink, KeyframeClock::new())
+    pub fn new(cfg: &VideoEncoderConfig, sink: PacketSink) -> Result<Self> {
+        Self::new_in_group(cfg, 0, (cfg.width, cfg.height), sink, KeyframeClock::new())
     }
 
     pub fn new_track(cfg: &VideoEncoderConfig, track: u8, input_size: (u32, u32), sink: PacketSink) -> Result<Self> {
         Self::new_in_group(cfg, track, input_size, sink, KeyframeClock::new())
     }
 
+    #[cfg(windows)]
     pub fn new_in_group(
         cfg: &VideoEncoderConfig,
+        track: u8,
+        _input_size: (u32, u32),
+        sink: PacketSink,
+        keyframes: Arc<KeyframeClock>,
+    ) -> Result<Self> {
+        // HEVC en Windows aún no está cableado: se codifica H.264 y se avisa.
+        // Es seguro porque el paquete de secuencia se autodescribe (avcC) y
+        // el recorder/destinos deciden el códec por el paquete, no por la config.
+        if cfg.kind.is_hevc() {
+            log::warn!("HEVC pedido pero aún no disponible en Windows: se codifica H.264 (Media Foundation)");
+        }
+        let encoder = platform::vt::MfEncoder::new(cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.max(100), cfg.keyframe_sec, false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            encoder: parking_lot::Mutex::new(encoder),
+            sink,
+            track,
+            last_config: Mutex::new(Vec::new()),
+            keyframes,
+            bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps.max(100)),
+            encoded: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn new_in_group(
+        _cfg: &VideoEncoderConfig,
         _track: u8,
         _input_size: (u32, u32),
         _sink: PacketSink,
-        keyframes: Arc<KeyframeClock>,
+        _keyframes: Arc<KeyframeClock>,
     ) -> Result<Self> {
-        let _ = (cfg, keyframes);
-        anyhow::bail!("VideoEncoder requires macOS for now (Windows Media Foundation encoder is milestone M2)")
+        anyhow::bail!("VideoEncoder requires macOS or Windows (Media Foundation)")
     }
 
     pub fn hardware(&self) -> Option<bool> {
+        #[cfg(windows)]
+        return Some(true);
+        #[cfg(not(windows))]
         None
     }
 
@@ -756,9 +796,37 @@ impl VideoEncoder {
         self.encode_at(frame, pts_ms, duration_ms, tick)
     }
 
-    pub fn encode_at(&self, _frame: &PixelBuffer, _pts_ms: u64, _duration_ms: u64, _tick: FrameTick) -> bool {
-        self.failed.fetch_add(1, Ordering::Relaxed);
-        false
+    pub fn encode_at(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64, tick: FrameTick) -> bool {
+        #[cfg(not(windows))]
+        {
+            let _ = (frame, pts_ms, duration_ms, tick);
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        #[cfg(windows)]
+        {
+            let keyframe = self.keyframes.decide(tick, self.cfg.keyframe_sec);
+            let mut chunks: Vec<(Vec<u8>, i64)> = Vec::new();
+            let result = {
+                let mut encoder = self.encoder.lock();
+                encoder.encode(frame, pts_ms as i64, duration_ms.max(1) as i64, keyframe, &mut |annexb, pts| {
+                    chunks.push((annexb.to_vec(), pts));
+                })
+            };
+            match result {
+                Ok(()) => {
+                    for (bytes, pts) in &chunks {
+                        self.emit_annexb(bytes, *pts);
+                    }
+                    true
+                }
+                Err(e) => {
+                    self.failed.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("Error del encoder Media Foundation: {e}");
+                    false
+                }
+            }
+        }
     }
 
     pub fn frames_encoded(&self) -> u64 {
@@ -768,7 +836,85 @@ impl VideoEncoder {
     pub fn frames_failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
     }
+
+    /// Convierte una muestra Annex B de Media Foundation en paquetes FLV
+    /// (AVCC), igual que `on_output` con las muestras de VideoToolbox:
+    /// SPS/PPS de un keyframe forman el `avcC` y solo viajan los NAL de
+    /// slice (1 = no-IDR, 5 = IDR) con prefijo de longitud.
+    #[cfg(windows)]
+    fn emit_annexb(&self, annexb: &[u8], pts_ms: i64) {
+        let nals = split_annexb(annexb);
+        let sps = nals.iter().find(|(t, _)| *t == 7).map(|(_, n)| *n);
+        let pps = nals.iter().find(|(t, _)| *t == 8).map(|(_, n)| *n);
+        let keyframe = nals.iter().any(|(t, _)| *t == 5);
+        let ts_ms = pts_ms.max(0) as u32;
+        if keyframe
+            && let (Some(sps), Some(pps)) = (sps, pps)
+            && sps.len() >= 4
+        {
+            let mut config = Vec::with_capacity(7 + 2 + sps.len() + 2 + pps.len());
+            config.extend_from_slice(&[0x01, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+            config.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+            config.extend_from_slice(sps);
+            config.push(1);
+            config.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+            config.extend_from_slice(pps);
+            let mut last = self.last_config.lock();
+            if *last != config {
+                let mut header = flv::video_sequence_header_track(&config, false, self.track);
+                header.ts_ms = ts_ms;
+                (self.sink)(header);
+                *last = config;
+            }
+        }
+        let mut payload = Vec::with_capacity(annexb.len() + 8 * nals.len());
+        for (kind, nal) in &nals {
+            if *kind == 1 || *kind == 5 {
+                payload.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                payload.extend_from_slice(nal);
+            }
+        }
+        if payload.is_empty() {
+            return;
+        }
+        let len = payload.len();
+        if let Some(packet) = flv::video_frame_track(len, keyframe, ts_ms, 0, false, self.track, |body| {
+            body.extend_from_slice(&payload);
+            true
+        }) {
+            self.encoded.fetch_add(1, Ordering::Relaxed);
+            (self.sink)(packet);
+        }
+    }
 }
+
+/// Trocea Annex B en `(tipo, bytes sin start code)` por `00 00 01`/`00 00 00 01`.
+#[cfg(windows)]
+fn split_annexb(data: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut starts: Vec<(usize, usize)> = Vec::new(); // (inicio datos, inicio start code)
+    let mut i = 0;
+    while i + 2 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push((i + 3, i));
+            i += 3;
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && i + 3 < data.len() && data[i + 3] == 1 {
+            starts.push((i + 4, i));
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    starts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(from, _))| {
+            let to = starts.get(index + 1).map(|&(_, code)| code).unwrap_or(data.len());
+            let nal = &data[from..to];
+            (!nal.is_empty()).then(|| (nal[0] & 0x1F, nal))
+        })
+        .collect()
+}
+
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]

@@ -21,6 +21,9 @@
 // módulo a módulo detrás de esta misma API segura, sin romper macOS.
 #[cfg(target_os = "macos")]
 pub mod aac;
+#[cfg(windows)]
+#[path = "aac_windows.rs"]
+pub mod aac;
 #[cfg(target_os = "macos")]
 pub mod av;
 #[cfg(target_os = "macos")]
@@ -70,6 +73,9 @@ pub mod text;
 #[cfg(target_os = "macos")]
 pub mod vision;
 #[cfg(target_os = "macos")]
+pub mod vt;
+#[cfg(windows)]
+#[path = "vt_windows.rs"]
 pub mod vt;
 #[cfg(target_os = "macos")]
 pub mod web;
