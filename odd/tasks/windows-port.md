@@ -1,0 +1,28 @@
+# Windows port
+
+Based on Midulive by midudev (GPL-3.0-only, see NOTICE.md). Fork:
+salema97/midulive. Branch: feature/windows-port. Plan: docs/WINDOWS-PORT.md.
+Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
+
+## Specs
+
+- S1: "Quiero copilar y build y ejecutame en windows estas en wsl" — la app debe compilar y ejecutarse en Windows.
+- S2: "Creame un plan para que se pueda" — existe docs/WINDOWS-PORT.md con fases M0-M5.
+- S3: "Hagamos un fork y comienza con la implementacion del plan" — fork salema97/midulive, rama feature/windows-port, implementación por unidades verificables sin romper macOS.
+
+## Tasks
+
+- T1: Dependencias Apple solo en target macOS (raíz + crates/platform), lib de platform vacía fuera de macOS, build.rs sin flag de enlazador de macOS en Windows. Linked S1, S3. Route: inline (unidad única sin trigger de escritor). Status: done. Evidencia: `cargo check -p midulive-platform --target x86_64-pc-windows-msvc` exit 0; app completa sigue exit 101 bloqueada en build scripts de dependencias GPUI (ver Log).
+- T2: Superficie de errores del engine en Windows (imports objc2 directos en src/engine/devices.rs, media.rs, sys.rs) y tipos neutros PixelBuffer/PixelFormat. Linked S1. Status: pending, bloqueada por T1.
+- T3: M2 encoder Media Foundation + selftest headless en Windows. Linked S1. Status: pending.
+
+## Log
+
+- L1: "Quiero copilar y build y ejecutame en windows estas en wsl"
+- L2: "Creame un plan para que se pueda"
+- L3: "Hagamos un fork y comienza con la implementacion del plan"
+- Evidencia previa: `cargo check --target x86_64-pc-windows-msvc` fallaba con ``objc2` only works on Apple platforms` (exit 101) antes de T1.
+- T1 verificado: tras gatear deps, ese error desaparece. `cargo check -p midulive-platform --target x86_64-pc-windows-msvc` → exit 0.
+- Siguiente bloqueo al compilar la app entera desde WSL, ya en dependencias (antes de llegar al engine): `vendor/gpui-pre/build.rs` necesita `llvm-rc` en cross (resuelto descargando llvm-21 en /tmp, sin sudo) y después `aws-lc-sys` exige NASM + herramientas MSVC (`GNU compiler is not supported for this target`, `NASM command not found`). Conclusión: el build de referencia debe ser Windows nativo con Visual Studio Build Tools; el cross desde WSL solo sirve para `cargo check` de crates sin C/build scripts.
+- Pendiente T2: obtener la superficie de errores del engine en Windows (imports objc2 en src/engine/*) compilando en Windows nativo, y crear los tipos neutros PixelBuffer/PixelFormat.
+- Fork: salema97/midulive (desde midudev/midulive), remotes: origin=fork, upstream=midudev. Rama feature/windows-port.
