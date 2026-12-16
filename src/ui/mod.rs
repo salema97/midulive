@@ -139,6 +139,37 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
 ];
 
+/// Iconos del catálogo de gpui-kit que el set por defecto no trae (y que el
+/// embed de gpui-kit-assets no incluye en el build cruzado de Windows):
+/// se sirven desde las copias propias en `resources/icons`.
+const FALLBACK_ICONS: &[(&str, &[u8])] = &[
+    ("icons/cpu.svg", include_bytes!("../../resources/icons/cpu.svg")),
+    ("icons/memory-stick.svg", include_bytes!("../../resources/icons/memory-stick.svg")),
+    ("icons/mic.svg", include_bytes!("../../resources/icons/mic.svg")),
+    ("icons/chevron-down.svg", include_bytes!("../../resources/icons/chevron-down.svg")),
+    ("icons/settings.svg", include_bytes!("../../resources/icons/settings.svg")),
+    ("icons/settings-2.svg", include_bytes!("../../resources/icons/settings-2.svg")),
+    ("icons/globe.svg", include_bytes!("../../resources/icons/globe.svg")),
+    ("icons/undo-2.svg", include_bytes!("../../resources/icons/undo-2.svg")),
+    ("icons/redo-2.svg", include_bytes!("../../resources/icons/redo-2.svg")),
+    ("icons/plus.svg", include_bytes!("../../resources/icons/plus.svg")),
+    ("icons/copy.svg", include_bytes!("../../resources/icons/copy.svg")),
+    ("icons/delete.svg", include_bytes!("../../resources/icons/delete.svg")),
+    ("icons/arrow-up.svg", include_bytes!("../../resources/icons/arrow-up.svg")),
+    ("icons/arrow-down.svg", include_bytes!("../../resources/icons/arrow-down.svg")),
+    ("icons/window-minimize.svg", include_bytes!("../../resources/icons/window-minimize.svg")),
+    ("icons/window-maximize.svg", include_bytes!("../../resources/icons/window-maximize.svg")),
+    ("icons/window-close.svg", include_bytes!("../../resources/icons/window-close.svg")),
+    ("icons/close.svg", include_bytes!("../../resources/icons/close.svg")),
+    ("icons/eye.svg", include_bytes!("../../resources/icons/eye.svg")),
+    ("icons/check.svg", include_bytes!("../../resources/icons/check.svg")),
+    ("icons/chevron-right.svg", include_bytes!("../../resources/icons/chevron-right.svg")),
+    ("icons/circle-check.svg", include_bytes!("../../resources/icons/circle-check.svg")),
+    ("icons/folder-open.svg", include_bytes!("../../resources/icons/folder-open.svg")),
+    ("icons/palette.svg", include_bytes!("../../resources/icons/palette.svg")),
+    ("icons/square.svg", include_bytes!("../../resources/icons/square.svg")),
+];
+
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
 /// respeta los colores del SVG; `svg()` sólo admite un color.
 const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
@@ -198,7 +229,12 @@ struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).find(|(name, _)| *name == path) {
+        if let Some((_, bytes)) = ICONS
+            .iter()
+            .chain(PLATFORM_LOGOS)
+            .chain(FALLBACK_ICONS)
+            .find(|(name, _)| *name == path)
+        {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
         // El set por defecto no trae todos los iconos del catálogo (p. ej.

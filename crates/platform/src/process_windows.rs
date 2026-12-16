@@ -4,8 +4,6 @@
 //! `SetThreadInformation`). Nada de esto finge datos: lo que no se sabe
 //! devuelve `None`/`false`, igual que un `sysctl` sin clave en macOS.
 
-use std::sync::OnceLock;
-use std::time::Instant;
 
 /// Ejecuta `work` y devuelve su resultado. Sin autoreleasepool en Windows:
 /// existe para que el llamante no cambie según la plataforma (en macOS sí
@@ -21,11 +19,24 @@ pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.to_string()).spawn(work);
 }
 
-/// Segundos de CPU del proceso. Stub: reloj de pared desde el primer uso
-/// (las estadísticas que lo muestran llegan con la medición real en M5).
+/// Segundos de CPU (usuario + sistema) del proceso vía `GetProcessTimes`.
 pub fn cpu_time_secs() -> f64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    // SAFETY: el pseudo-handle del proceso actual es válido para esta llamada.
+    unsafe {
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user).is_err() {
+            return 0.0;
+        }
+        let to_secs = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64) as f64 / 10_000_000.0;
+        to_secs(kernel) + to_secs(user)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,9 +65,15 @@ fn total_phys() -> Option<u64> {
     (status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
 }
 
-/// Huella física del proceso. Stub: sin IOKit no hay equivalente sencillo.
+/// Huella física del proceso: working set actual vía `GetProcessMemoryInfo`
+/// (equivalente práctico a la huella de macOS para la barra de estado).
 pub fn phys_footprint() -> Option<u64> {
-    None
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: estructura inicializada con su tamaño; la llamada solo escribe en ella.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) }.ok()?;
+    (counters.WorkingSetSize > 0).then_some(counters.WorkingSetSize as u64)
 }
 
 /// Clave `sysctl` de texto. Las claves son de macOS (`kern.*`, `machdep.*`):

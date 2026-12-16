@@ -3698,8 +3698,16 @@ impl Dock {
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(tr(
-                        "Todo lo que suena en el Mac (excepto Midulive)",
-                        "Everything playing on the Mac (except Midulive)",
+                        if cfg!(windows) {
+                            "Todo lo que suena en el sistema (excepto Midulive)"
+                        } else {
+                            "Todo lo que suena en el Mac (excepto Midulive)"
+                        },
+                        if cfg!(windows) {
+                            "Everything playing on the system (except Midulive)"
+                        } else {
+                            "Everything playing on the Mac (except Midulive)"
+                        },
                     ))
                     .into_any_element(),
                 audio.system_enabled,
