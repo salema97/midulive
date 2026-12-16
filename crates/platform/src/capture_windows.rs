@@ -77,6 +77,9 @@ mod dxgi {
         staging: Option<ID3D11Texture2D>,
         width: u32,
         height: u32,
+        cursor: Option<(crate::cv::PixelBuffer, i32, i32)>,
+        cursor_pos: (i32, i32),
+        cursor_visible: bool,
     }
 
     // SAFETY: la sesión se crea, se usa y se suelta en un solo hilo (el de
@@ -134,6 +137,9 @@ mod dxgi {
                     staging: None,
                     width: (coords.right - coords.left).max(0) as u32,
                     height: (coords.bottom - coords.top).max(0) as u32,
+                    cursor: None,
+                    cursor_pos: (0, 0),
+                    cursor_visible: false,
                 })
             }
         }
@@ -152,9 +158,104 @@ mod dxgi {
                     Err(e) if e.code().0 as u32 == 0x887A_0027 => return Ok(None), // WAIT_TIMEOUT
                     Err(e) => return Err(format!("AcquireNextFrame: {e}")),
                 }
+                self.cursor_visible = info.PointerPosition.Visible.as_bool();
+                self.cursor_pos = (info.PointerPosition.Position.x, info.PointerPosition.Position.y);
+                if info.PointerShapeBufferSize > 0 {
+                    self.update_cursor_shape(info.PointerShapeBufferSize);
+                }
                 let result = self.copy_frame(resource);
                 let _ = self.duplication.ReleaseFrame();
                 result
+            }
+        }
+
+        /// Cursor actual para componer sobre el frame: (forma, x, y) ya con
+        /// el hotspot descontado. `None` si no hay forma o no está visible.
+        pub fn cursor_overlay(&self) -> Option<(crate::cv::PixelBuffer, i32, i32)> {
+            if !self.cursor_visible {
+                return None;
+            }
+            let (frame, hot_x, hot_y) = self.cursor.as_ref()?;
+            Some((frame.clone(), self.cursor_pos.0 - hot_x, self.cursor_pos.1 - hot_y))
+        }
+
+        fn update_cursor_shape(&mut self, buffer_size: u32) {
+            // SAFETY: el buffer lo pasamos nosotros con el tamaño que anuncia
+            // el frame; GetFramePointerShape lo rellena si sigue vigente.
+            unsafe {
+                let mut buffer = vec![0u8; buffer_size as usize];
+                let mut required: u32 = 0;
+                let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                let handshake = self.duplication.GetFramePointerShape(
+                    buffer_size,
+                    buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                    &mut required,
+                    &mut info,
+                );
+                if handshake.is_err() || info.Width == 0 || info.Height == 0 {
+                    return;
+                }
+                let (w, h, pitch) = (info.Width as usize, info.Height as usize, info.Pitch as usize);
+                let mut bgra = vec![0u8; w * h * 4];
+                match info.Type {
+                    1 => {
+                        // MONO: plano AND y plano XOR de 1 bpp, de `pitch` bytes.
+                        let bit = |plane_row: usize, x: usize| -> bool {
+                            let byte = buffer.get(plane_row * pitch + x / 8).copied().unwrap_or(0);
+                            (byte >> (7 - (x % 8))) & 1 == 1
+                        };
+                        for y in 0..h {
+                            for x in 0..w {
+                                let (and, xor) = (bit(y, x), bit(y + h, x));
+                                let px = match (and, xor) {
+                                    (false, false) => [255, 255, 255, 255],
+                                    (false, true) => [0, 0, 0, 255],
+                                    (true, _) => [0, 0, 0, 0],
+                                };
+                                bgra[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&px);
+                            }
+                        }
+                    }
+                    4 => {
+                        // MASKED_COLOR: BGRA con el alfa como máscara.
+                        for y in 0..h {
+                            for x in 0..w {
+                                let s = y * pitch + x * 4;
+                                let d = (y * w + x) * 4;
+                                if s + 3 < buffer.len() {
+                                    bgra[d] = buffer[s];
+                                    bgra[d + 1] = buffer[s + 1];
+                                    bgra[d + 2] = buffer[s + 2];
+                                    bgra[d + 3] = if buffer[s + 3] == 0 { 0 } else { 255 };
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // COLOR (2) y cualquier otro: BGRA directo por filas.
+                        for y in 0..h {
+                            let s = y * pitch;
+                            let copy = (w * 4).min(buffer.len().saturating_sub(s));
+                            bgra[y * w * 4..y * w * 4 + copy].copy_from_slice(&buffer[s..s + copy]);
+                        }
+                    }
+                }
+                let Some(mut pool) = crate::cv::BufferPool::new(info.Width, info.Height, crate::cv::FORMAT_BGRA, crate::cv::ColorMatrix::Bt709) else { return };
+                let Some(mut frame) = pool.next_mut() else { return };
+                let copied = (|| {
+                    let mut lock = frame.lock()?;
+                    let plane = lock.plane_mut(0)?;
+                    for y in 0..h {
+                        let s = y * w * 4;
+                        let d = y * plane.stride;
+                        let n = (w * 4).min(plane.stride);
+                        plane.data[d..d + n].copy_from_slice(&bgra[s..s + n]);
+                    }
+                    Some(())
+                })();
+                if copied.is_some() {
+                    self.cursor = Some((frame.into_shared(), info.HotSpot.x, info.HotSpot.y));
+                }
             }
         }
 

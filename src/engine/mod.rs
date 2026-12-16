@@ -486,18 +486,20 @@ pub mod devices {
             #[cfg(windows)]
             {
                 use std::sync::atomic::Ordering;
-                if let ScreenTarget::Display { display, .. } = &target {
+                if let ScreenTarget::Display { display, cursor } = &target {
                     let display_id = match display {
                         super::capture::DisplayRef::Id(id) => *id,
                         super::capture::DisplayRef::Uuid(uuid) => uuid.parse().unwrap_or(0),
                     };
                     if let Some(slot) = slot.clone() {
+                        let show_cursor = *cursor;
                         let cancelled = Arc::new(AtomicBool::new(false));
                         let flag = cancelled.clone();
                         let thread = std::thread::Builder::new().name("midulive-dxgi-capture".into()).spawn(move || {
                             match platform::capture::DesktopCapture::new(display_id) {
                                 Ok(mut capture) => {
                                     let mut first = true;
+                                    let mut cursor_logged = false;
                                     while !flag.load(Ordering::Relaxed) {
                                         match capture.next_frame(100) {
                                             Ok(Some(frame)) => {
@@ -509,6 +511,21 @@ pub mod devices {
                                                     );
                                                     first = false;
                                                 }
+                                                let frame = if show_cursor
+                                                    && let Some((cursor_frame, dx, dy)) = capture.cursor_overlay()
+                                                {
+                                                    if !cursor_logged {
+                                                        cursor_logged = true;
+                                                        log::info!(
+                                                            "Cursor DXGI recibido: {}x{} en ({dx},{dy})",
+                                                            cursor_frame.width(),
+                                                            cursor_frame.height()
+                                                        );
+                                                    }
+                                                    blend_cursor(&frame, &cursor_frame, dx, dy).unwrap_or(frame)
+                                                } else {
+                                                    frame
+                                                };
                                                 slot.publish(frame);
                                             }
                                             Ok(None) => {}
@@ -717,6 +734,55 @@ pub mod devices {
             }
         }
     }
+
+    /// Compone la forma del cursor (BGRA con alfa) sobre un frame BGRA,
+    /// devolviendo un frame nuevo (el recibido no se modifica).
+    #[cfg(windows)]
+    fn blend_cursor(
+        frame: &crate::engine::sys::PixelBuffer,
+        cursor: &crate::engine::sys::PixelBuffer,
+        dx: i32,
+        dy: i32,
+    ) -> Option<crate::engine::sys::PixelBuffer> {
+        use crate::engine::sys::{BufferPool, ColorMatrix};
+        let (w, h) = (frame.width() as u32, frame.height() as u32);
+        let mut pool = BufferPool::new(w, h, platform::cv::FORMAT_BGRA, ColorMatrix::Bt709)?;
+        let mut out = pool.next_mut()?;
+        {
+            let src_lock = frame.lock_read()?;
+            let src = src_lock.plane(0)?;
+            let clock_lock = cursor.lock_read()?;
+            let shape = clock_lock.plane(0)?;
+            let mut lock = out.lock()?;
+            let plane = lock.plane_mut(0)?;
+            for y in 0..h as usize {
+                let s = y * src.stride;
+                let d = y * plane.stride;
+                let n = (w as usize * 4).min(src.data.len().saturating_sub(s)).min(plane.data.len().saturating_sub(d));
+                plane.data[d..d + n].copy_from_slice(&src.data[s..s + n]);
+            }
+            for cy in 0..cursor.height() as i32 {
+                for cx in 0..cursor.width() as i32 {
+                    let (tx, ty) = (dx + cx, dy + cy);
+                    if tx < 0 || ty < 0 || tx as usize >= w as usize || ty as usize >= h as usize {
+                        continue;
+                    }
+                    let si = cy as usize * shape.stride + cx as usize * 4;
+                    let sa = shape.data.get(si + 3).copied().unwrap_or(0) as f32 / 255.0;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let di = ty as usize * plane.stride + tx as usize * 4;
+                    for c in 0..3 {
+                        let s = shape.data.get(si + c).copied().unwrap_or(0) as f32;
+                        plane.data[di + c] = (s * sa + plane.data[di + c] as f32 * (1.0 - sa)).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        Some(out.into_shared())
+    }
+
 }
 
 #[cfg(not(target_os = "macos"))]
