@@ -2598,7 +2598,7 @@ impl Render for PreviewView {
                                                 false,
                                             );
                                             if let Some(old) = track_preview_image(image) {
-                                                let _ = window.drop_image(old);
+                                                cx.drop_image(old, Some(window));
                                             }
                                         }
                                     }

@@ -162,6 +162,7 @@ const FALLBACK_ICONS: &[(&str, &[u8])] = &[
     ("icons/window-close.svg", include_bytes!("../../resources/icons/window-close.svg")),
     ("icons/close.svg", include_bytes!("../../resources/icons/close.svg")),
     ("icons/eye.svg", include_bytes!("../../resources/icons/eye.svg")),
+    ("icons/eye-off.svg", include_bytes!("../../resources/icons/eye-off.svg")),
     ("icons/check.svg", include_bytes!("../../resources/icons/check.svg")),
     ("icons/chevron-right.svg", include_bytes!("../../resources/icons/chevron-right.svg")),
     ("icons/circle-check.svg", include_bytes!("../../resources/icons/circle-check.svg")),
