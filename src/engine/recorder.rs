@@ -173,24 +173,9 @@ impl Recorder {
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// El espacio libre se lee con `statvfs` (Unix); en Windows llega con
-/// `GetDiskFreeSpaceEx` en M3 y hasta entonces no se cierra por espacio.
-#[cfg(not(unix))]
+/// El espacio libre se comprobará con `GetDiskFreeSpaceEx` cuando la
+/// grabación lo necesite en Windows; hasta entonces no se cierra por espacio.
 fn check_free_space(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn check_free_space(dir: &Path) -> std::io::Result<()> {
-    let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
-    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
-    if free < MIN_FREE_BYTES {
-        let gb = free as f64 / 1e9;
-        return Err(std::io::Error::other(trf!(
-            "Queda poco espacio en el disco ({gb:.1} GB): grabación cerrada",
-            "Low disk space ({gb:.1} GB): recording closed"
-        )));
-    }
     Ok(())
 }
 

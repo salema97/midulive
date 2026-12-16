@@ -2220,14 +2220,12 @@ fn canvas_rects(container: Bounds<Pixels>, canvases: &[(Canvas, (u32, u32))]) ->
 }
 
 /// Nombre del lienzo encima de él; el que se edita, resaltado y con un punto de acento.
-#[cfg(windows)]
 use std::sync::Arc;
 
 /// Preview en Windows: el renderer D3D11 de GPUI no implementa superficies
 /// externas (`draw_surfaces` vacío en 0.3.12), así que el frame se pinta
 /// como imagen del atlas (conversión NV12/BGRA→BGRA en CPU por frame).
 /// Es la vía funcional de M4; la superficie GPU compartida es M5.
-#[cfg(windows)]
 fn preview_render_image(frame: &crate::engine::sys::PixelBuffer) -> Option<Arc<RenderImage>> {
     let (w, h) = (frame.width(), frame.height());
     if w == 0 || h == 0 {
@@ -2278,12 +2276,10 @@ fn preview_render_image(frame: &crate::engine::sys::PixelBuffer) -> Option<Arc<R
 /// Imágenes del preview de los últimos frames: el atlas no debe acumular
 /// una entrada por frame; se suelta la más antigua al pasar de 8 (siempre
 /// de frames ya pasados, nunca del que se está pintando).
-#[cfg(windows)]
 thread_local! {
     static PREVIEW_IMAGES: std::cell::RefCell<Vec<Arc<RenderImage>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(windows)]
 fn track_preview_image(image: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
     PREVIEW_IMAGES.with(|cell| {
         let mut images = cell.borrow_mut();
@@ -2589,12 +2585,9 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
-                                        // La superficie directa es el parche Metal de
-                                        // GPUI (macOS); en Windows el preview llega
-                                        // con el renderer D3D11 (M4) y aquí no pinta.
-                                        #[cfg(target_os = "macos")]
-                                        window.paint_surface(*rect, frame.0.clone());
-                                        #[cfg(windows)]
+                                        // En Windows el preview se pinta como imagen
+                                        // del atlas (GPUI-Windows no tiene superficies).
+
                                         if let Some(image) = preview_render_image(frame) {
                                             let _ = window.paint_image(
                                                 *rect,
@@ -2608,8 +2601,6 @@ impl Render for PreviewView {
                                                 let _ = window.drop_image(old);
                                             }
                                         }
-                                        #[cfg(not(any(target_os = "macos", windows)))]
-                                        let _ = frame;
                                     }
                                 }
                                 if rects.len() > 1 {
@@ -3698,16 +3689,8 @@ impl Dock {
                     .text_color(theme.muted_foreground)
                     .truncate()
                     .child(tr(
-                        if cfg!(windows) {
-                            "Todo lo que suena en el sistema (excepto Midulive)"
-                        } else {
-                            "Todo lo que suena en el Mac (excepto Midulive)"
-                        },
-                        if cfg!(windows) {
-                            "Everything playing on the system (except Midulive)"
-                        } else {
-                            "Everything playing on the Mac (except Midulive)"
-                        },
+                        "Todo lo que suena en el sistema (excepto Midulive)",
+                        "Everything playing on the system (except Midulive)",
                     ))
                     .into_any_element(),
                 audio.system_enabled,

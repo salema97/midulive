@@ -2,8 +2,6 @@
 //! son `CVPixelBuffer` (IOSurface); fuera de macOS, buffers en CPU con la
 //! misma superficie (ver `crates/platform/src/cv_windows.rs`).
 
-#[cfg(target_os = "macos")]
-pub use platform::cf::{as_cfdict, dict, set_bool};
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 
 /// Rejilla común de presentación. Calcula cada límite desde el origen para que

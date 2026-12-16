@@ -39,7 +39,7 @@ pub fn status_item(main: &Entity<MainView>, cx: &App) -> Stateful<Div> {
     let found = findings(s, m.config.output.encoder);
     let level = gpu::level(&found);
     let text = match (&s.gpu.renderer, s.gpu.utilization) {
-        (Renderer::Failed, _) => tr("GPU: sin Metal", "GPU: no Metal").to_string(),
+        (Renderer::Failed, _) => tr("GPU: sin dispositivo", "GPU: no device").to_string(),
         (_, Some(u)) => trf!("GPU {u:.0} %", "GPU {u:.0}%"),
         (_, None) => "GPU".to_string(),
     };
@@ -149,9 +149,9 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             .when_some(level, |el, level| el.child(dot(level, cx)))
     };
     let (composition, composition_level) = match &s.gpu.renderer {
-        Renderer::Metal { name, .. } => (format!("Metal · {name}"), Level::Ok),
+        Renderer::Gpu { name } => (format!("GPU · {name}"), Level::Ok),
         Renderer::Pending => (tr("Sin componer todavía", "Not compositing yet").into(), Level::Ok),
-        Renderer::Failed => (tr("Sin GPU: no se pudo crear el dispositivo Metal", "No GPU: could not create the Metal device").into(), Level::Bad),
+        Renderer::Failed => (tr("Sin GPU: no se pudo crear el dispositivo GPU", "No GPU: could not create the GPU device").into(), Level::Bad),
     };
     let encoder_rows: Vec<Div> = if s.encoders.is_empty() {
         let level = if configured == EncoderKind::H264Software { Level::Warn } else { Level::Ok };
@@ -181,8 +181,8 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
     let thermal = match s.gpu.thermal {
         Thermal::Nominal => ("Normal", Level::Ok),
         Thermal::Fair => (tr("Algo elevada", "Slightly elevated"), Level::Ok),
-        Thermal::Serious => (tr("Alta: macOS reduce el rendimiento", "High: macOS reduces performance"), Level::Warn),
-        Thermal::Critical => (tr("Crítica: macOS reduce mucho el rendimiento", "Critical: macOS greatly reduces performance"), Level::Bad),
+        Thermal::Serious => (tr("Alta: el sistema reduce el rendimiento", "High: the system reduces performance"), Level::Warn),
+        Thermal::Critical => (tr("Crítica: el sistema reduce mucho el rendimiento", "Critical: the system greatly reduces performance"), Level::Bad),
     };
     v_flex()
         .text_sm()

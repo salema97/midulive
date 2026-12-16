@@ -70,55 +70,21 @@ impl Machine for System {
         crate::engine::compositor::image_size(path)
     }
     fn video_size(&self, path: &str) -> Option<(f32, f32)> {
-        // La geometría del vídeo la lee AVFoundation (macOS); hasta M2
-        // (Media Foundation) en Windows se importa sin saber el tamaño.
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = path;
-            return None;
-        }
-        #[cfg(target_os = "macos")]
         if !Path::new(path).is_file() {
             return None;
         }
-        #[cfg(target_os = "macos")]
-        {
-        objc2::rc::autoreleasepool(|_| {
-            let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
-            // Vídeos grabados en vertical: la transformación gira 90°.
-            let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
-            let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
-            (w > 0.0 && h > 0.0).then_some((w as f32, h as f32))
-        })
-        }
+        platform::capture::video_size(path).map(|(w, h)| (w as f32, h as f32))
     }
     fn countdown_size(&self, countdown: &Countdown) -> Option<(f32, f32)> {
         crate::engine::compositor::countdown_size(countdown)
     }
 }
 
-/// Los IDs/resoluciones vienen de CoreGraphics (macOS); en Windows la
-/// enumeración llega con DXGI en M3 y hasta entonces no hay pantallas.
-#[cfg(not(target_os = "macos"))]
+/// Pantallas del sistema vía DXGI (`platform::capture`).
 fn system_displays() -> Vec<ObsDisplay> {
-    Vec::new()
-}
-
-#[cfg(target_os = "macos")]
-fn system_displays() -> Vec<ObsDisplay> {
-    use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
-
-    platform::cg::active_displays()
+    platform::capture::list_displays()
         .into_iter()
-        .map(|id| {
-            let uuid = platform::cg::display_uuid(id);
-            let mode = CGDisplayCopyDisplayMode(id);
-            let pixels = (
-                CGDisplayMode::pixel_width(mode.as_deref()) as u32,
-                CGDisplayMode::pixel_height(mode.as_deref()) as u32,
-            );
-            ObsDisplay { id, uuid, pixels }
-        })
+        .map(|d| ObsDisplay { id: d.id, uuid: d.id.to_string(), pixels: (d.width, d.height) })
         .collect()
 }
 

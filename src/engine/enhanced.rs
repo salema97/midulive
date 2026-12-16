@@ -90,25 +90,9 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
 }
 
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
-    #[cfg(target_os = "macos")]
-    let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
-    #[cfg(not(target_os = "macos"))]
     let cpu = "Windows".to_string();
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
-    #[cfg(target_os = "macos")]
-    let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
-        let info = objc2_foundation::NSProcessInfo::processInfo();
-        let version = info.operatingSystemVersion();
-        let release = match version.majorVersion {
-            14 => "Sonoma",
-            15 => "Sequoia",
-            26 => "Tahoe",
-            _ => "unknown",
-        };
-        (info.operatingSystemVersionString().to_string(), release)
-    });
-    #[cfg(not(target_os = "macos"))]
     let (os_version_string, release) = ("Windows".to_string(), "unknown");
     json!({
         "service": "IVS",

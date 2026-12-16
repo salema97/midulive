@@ -1,22 +1,20 @@
-//! Estado de la GPU para la barra de estado: uso, dispositivo Metal, límites
-//! que impone macOS (temperatura, bajo consumo) y qué parte del pipeline se
+//! Estado de la GPU para la barra de estado: uso, dispositivo gráfico y
+//! qué parte del pipeline se
 //! está haciendo de verdad en la GPU o, sin avisar, en la CPU.
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
-#[cfg(target_os = "macos")]
-use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
-/// Estado del compositor Metal.
+/// Estado del compositor GPU.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Renderer {
     /// Todavía no se ha compuesto nada.
     #[default]
     Pending,
     /// Compone en la GPU con este dispositivo.
-    Metal { name: String, registry_id: u64 },
-    /// No se pudo crear el dispositivo Metal o compilar los shaders.
+    Gpu { name: String },
+    /// No se pudo crear el dispositivo GPU o compilar los shaders.
     Failed,
 }
 
@@ -29,12 +27,12 @@ pub enum Thermal {
     Critical,
 }
 
-/// Codificador activo de un lienzo y si VideoToolbox confirma que usa el chip.
+/// Codificador activo de un lienzo y si Media Foundation confirma que usa el chip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncoderStatus {
     pub canvas: crate::config::Canvas,
     pub kind: EncoderKind,
-    /// `None`: VideoToolbox no lo informa.
+    /// `None`: Media Foundation no lo informa.
     pub hardware: Option<bool>,
     /// Para quién es, si no es el codificador del lienzo (p. ej. «Twitch 1280×720»).
     pub detail: Option<String>,
@@ -66,28 +64,11 @@ impl GpuSampler {
         let now = Instant::now();
         if !self.last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(900)) {
             self.last = Some(now);
-            let registry_id = match renderer {
-                Renderer::Metal { registry_id, .. } => Some(*registry_id),
-                _ => None,
-            };
-            self.utilization = device_utilization(registry_id);
+            self.utilization = device_utilization();
             self.avg = match (self.avg, self.utilization) {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            // Temperatura y modo de bajo consumo son de NSProcessInfo (macOS);
-            // fuera de macOS quedan en `Nominal`/`false` hasta el sensor de M5.
-            #[cfg(target_os = "macos")]
-            objc2::rc::autoreleasepool(|_| {
-                let info = NSProcessInfo::processInfo();
-                self.thermal = match info.thermalState() {
-                    NSProcessInfoThermalState::Fair => Thermal::Fair,
-                    NSProcessInfoThermalState::Serious => Thermal::Serious,
-                    NSProcessInfoThermalState::Critical => Thermal::Critical,
-                    _ => Thermal::Nominal,
-                };
-                self.low_power_mode = info.isLowPowerModeEnabled();
-            });
         }
         GpuStats {
             renderer: renderer.clone(),
@@ -101,16 +82,9 @@ impl GpuSampler {
 
 // ---------- IOKit ----------
 
-/// «Device Utilization %» de las estadísticas del acelerador (IOAccelerator).
-/// Con varias GPU se queda con la del compositor; si no la encuentra, la más usada.
-#[cfg(target_os = "macos")]
-fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
-    platform::iokit::accelerator_utilization(registry_id)
-}
-
-/// Fuera de macOS no hay IOKit: la utilización se muestra como desconocida.
-#[cfg(not(target_os = "macos"))]
-fn device_utilization(_registry_id: Option<u64>) -> Option<f32> {
+/// Uso de GPU del sistema: sin IOKit en Windows se muestra como desconocido
+/// (el contador PDH de GPU llegará con el panel de diagnóstico).
+fn device_utilization() -> Option<f32> {
     None
 }
 
@@ -159,13 +133,13 @@ pub fn diagnose(
             level: Level::Bad,
             title: tr("La composición no tiene GPU", "Compositing has no GPU").into(),
             why: tr(
-                "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
-                "Could not create the compositor's Metal device: the scene is not composited and the preview, stream and recording get no picture.",
+                "No se pudo crear el dispositivo GPU del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
+                "Could not create the compositor's GPU device: the scene is not composited and the preview, stream and recording get no picture.",
             )
             .into(),
             fix: tr(
-                "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
-                "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+                "Reinicia Midulive y, si sigue igual, el PC. En una máquina virtual, activa la aceleración gráfica.",
+                "Restart Midulive and, if it persists, the PC. In a virtual machine, turn on graphics acceleration.",
             )
             .into(),
             action: None,
@@ -180,8 +154,8 @@ pub fn diagnose(
                 e.canvas.label().to_lowercase()
             ),
             why: trf!(
-                "Se pidió {} pero VideoToolbox informa de que no usa el codificador del chip: la CPU hace el trabajo.",
-                "{} was requested but VideoToolbox reports it is not using the chip's encoder: the CPU is doing the work.",
+                "Se pidió {} pero Media Foundation informa de que no usa el codificador del chip: la CPU hace el trabajo.",
+                "{} was requested but Media Foundation reports it is not using the chip's encoder: the CPU is doing the work.",
                 e.kind.label()
             ),
             fix: tr(
@@ -296,7 +270,7 @@ mod tests {
 
     fn metal() -> GpuStats {
         GpuStats {
-            renderer: Renderer::Metal { name: "Apple M3".into(), registry_id: 1 },
+            renderer: Renderer::Gpu { name: "NVIDIA GeForce RTX 5070".into() },
             utilization: Some(30.),
             utilization_avg: Some(30.),
             ..GpuStats::default()
@@ -341,11 +315,4 @@ mod tests {
         assert!(f.iter().any(|f| f.why.contains("12 frames")));
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn lee_el_uso_de_gpu() {
-        // En cualquier Mac con GPU hay un IOAccelerator con estadísticas.
-        let u = device_utilization(None).expect("uso de GPU");
-        assert!((0.0..=100.0).contains(&u));
-    }
 }

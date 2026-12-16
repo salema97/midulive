@@ -7,11 +7,6 @@ use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
-#[cfg(unix)]
-use std::os::fd::AsFd;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-#[cfg(windows)]
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,24 +82,12 @@ pub enum ChatEvent {
     Expired,
 }
 
-/// Extremo despertador: par de sockets Unix en Unix; en Windows no existen
-/// los sockets Unix de `std` como par anónimo, así que se usa un par TCP
-/// sobre loopback, que cumple la misma función (un byte que despierta).
-#[cfg(unix)]
-type WakeStream = UnixStream;
-#[cfg(windows)]
+/// Extremo despertador: std no ofrece pares anónimos en Windows, así que se
+/// usa un par TCP sobre loopback (un byte que despierta el hilo del chat).
 type WakeStream = TcpStream;
 
 /// Crea el par despertador ya en modo no bloqueante.
 fn wake_pair() -> std::io::Result<(WakeStream, WakeStream)> {
-    #[cfg(unix)]
-    {
-        let (a, b) = UnixStream::pair()?;
-        a.set_nonblocking(true)?;
-        b.set_nonblocking(true)?;
-        Ok((a, b))
-    }
-    #[cfg(windows)]
     {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
@@ -339,26 +322,7 @@ fn session(
 
 /// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
 /// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
-#[cfg(unix)]
-fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
-    // Se redondea hacia arriba al milisegundo (como antes): nunca antes de tiempo.
-    let millis = timeout.as_millis().min(i32::MAX as u128 - 1) as i64 + 1;
-    let timeout = Timespec { tv_sec: millis / 1000, tv_nsec: (millis % 1000) * 1_000_000 };
-    let ready = poll(&mut fds, Some(&timeout)).unwrap_or(0);
-    let (sock_events, wake_events) = (fds[0].revents(), fds[1].revents());
-    if !wake_events.is_empty() {
-        waker.drain();
-    }
-    ready > 0 && !sock_events.is_empty()
-}
 
-/// Versión Windows sin `poll()`: sondeo con `peek` en los sockets no
-/// bloqueantes hasta la fecha límite (sin hilos ni registro de esperas).
-/// Un error de lectura cuenta como "listo", igual que un evento de cierre
-/// en `poll`: el lector dará el error verdadero.
-#[cfg(windows)]
 fn socket_ready(sock: &TcpStream, wake: &WakeStream, waker: &Waker, timeout: Duration) -> bool {
     fn readable(stream: &TcpStream) -> bool {
         let mut byte = [0u8; 1];

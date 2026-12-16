@@ -25,9 +25,5 @@ jobs:
       - name: Platform crate for Windows MSVC
         run: cargo check -p midulive-platform --target x86_64-pc-windows-msvc
 
-      # Diagnóstico (T2): la app completa aún no compila en Windows porque
-      # el engine usa tipos de Apple directamente. Este paso no bloquea:
-      # existe para publicar la superficie real de errores en el job.
-      - name: App diagnostic (expected to fail until T2)
-        continue-on-error: true
-        run: cargo check --target x86_64-pc-windows-msvc
+      - name: Build app for Windows MSVC
+        run: cargo build --target x86_64-pc-windows-msvc

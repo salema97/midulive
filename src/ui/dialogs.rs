@@ -110,8 +110,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                     if !is_supported_video(&path) {
                         window.push_notification(
                             Notification::warning(tr(
-                                "macOS sólo reproduce MP4, MOV y M4V. Convierte el archivo a uno de esos formatos.",
-                                "macOS only plays MP4, MOV and M4V. Convert the file to one of those formats.",
+                                "Windows reproduce MP4, MOV, M4V, WMV y AVI. Convierte el archivo a uno de esos formatos.",
+                                "Windows plays MP4, MOV, M4V, WMV and AVI. Convert the file to one of those formats.",
                             ))
                             .title(tr("Formato de vídeo no compatible", "Unsupported video format")),
                             cx,

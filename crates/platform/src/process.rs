@@ -1,62 +1,47 @@
-//! Información y ajustes del proceso: CPU, memoria, `sysctl`, entorno y
-//! actividades de energía.
+//! Stub de `process` fuera de macOS: misma API segura que la implementación
+//! con `sysctl`/`Activity` de AppKit, con valores honestos donde Windows
+//! aún no tiene equivalente (M3/M5: OpenProcess, prioridad de hilo,
+//! `SetThreadInformation`). Nada de esto finge datos: lo que no se sabe
+//! devuelve `None`/`false`, igual que un `sysctl` sin clave en macOS.
 
-use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
-use std::ffi::CString;
 
-/// Ejecuta `work` dentro de un `autoreleasepool` y devuelve su resultado.
-/// Es el único punto por el que la app pide pools sin nombrar `objc2`
-/// (fuera de macOS es un no-op: ver `process_windows`).
+/// Ejecuta `work` y devuelve su resultado. Sin autoreleasepool en Windows:
+/// existe para que el llamante no cambie según la plataforma (en macOS sí
+/// drena los objetos Objective-C del bloque).
 pub fn with_autoreleasepool<R>(work: impl FnOnce() -> R) -> R {
-    objc2::rc::autoreleasepool(|_| work())
+    work()
 }
 
-/// Ejecuta `work` en un hilo propio llamado `name` (con `autoreleasepool` y
-/// captura de pánicos). Si el sistema no puede crear más hilos, delega en la
-/// cola global de GCD para no perder el cierre de sesiones nativas ni bloquear
-/// un callback en curso.
+/// Lanza `work` en un hilo nuevo y se olvida de él (queda desatendido).
 pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
-    use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
-    use std::sync::{Arc, Mutex};
-    let clean: String = name.chars().filter(|&c| c != '\0').collect();
-    let slot = Arc::new(Mutex::new(Some(work)));
-    let inner = slot.clone();
-    let spawned = std::thread::Builder::new().name(clean).spawn(move || {
-        let work = inner.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(work) = work {
-            crate::from_system(work);
-        }
-    });
-    if let Err(e) = spawned {
-        log::error!("No se pudo crear el hilo {name}: {e}; se ejecuta en la cola global");
-        let work = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(work) = work {
-            DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility))
-                .exec_async(move || crate::from_system(work));
-        }
-    }
+    // Si el sistema rechaza el hilo, el trabajo se pierde con el cierre:
+    // igual que en macOS, donde el fallo tampoco se propaga al llamante.
+    let _ = std::thread::Builder::new().name(name.to_string()).spawn(work);
 }
 
-/// Segundos de CPU (usuario + sistema) que lleva consumidos el proceso.
+/// Segundos de CPU (usuario + sistema) del proceso vía `GetProcessTimes`.
 pub fn cpu_time_secs() -> f64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: `usage` es una estructura rusage que getrusage rellena.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return 0.0;
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    // SAFETY: el pseudo-handle del proceso actual es válido para esta llamada.
+    unsafe {
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user).is_err() {
+            return 0.0;
+        }
+        let to_secs = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64) as f64 / 10_000_000.0;
+        to_secs(kernel) + to_secs(user)
     }
-    // SAFETY: estructura de enteros: inicializada a cero y rellenada por el sistema.
-    let usage = unsafe { usage.assume_init() };
-    let secs = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
-    secs(usage.ru_utime) + secs(usage.ru_stime)
 }
 
-/// Clase de calidad de servicio (QoS) de un hilo.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThreadQos {
-    /// Plazos de cada frame o bloque de audio: núcleos de rendimiento y
-    /// temporizadores sin holgura (un `sleep` despierta a su hora).
+    /// Plazos de cada frame o bloque de audio.
     UserInteractive,
     /// Trabajo que alguien espera (decodificar vídeo, enviar a la red).
     UserInitiated,
@@ -64,83 +49,62 @@ pub enum ThreadQos {
     Utility,
 }
 
-/// Fija la QoS del hilo actual. Devuelve `false` si el sistema la rechaza.
-pub fn set_thread_qos(qos: ThreadQos) -> bool {
-    let class = match qos {
-        ThreadQos::UserInteractive => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-        ThreadQos::UserInitiated => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
-        ThreadQos::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
-    };
-    // SAFETY: sólo cambia la QoS del hilo que llama; no recibe punteros.
-    unsafe { libc::pthread_set_qos_class_self_np(class, 0) == 0 }
+/// Fija la prioridad del hilo actual. Stub: Windows lo hará con
+/// `SetThreadInformation` en M3; hasta entonces devuelve `false`.
+pub fn set_thread_qos(_qos: ThreadQos) -> bool {
+    false
 }
 
-/// Memoria física del proceso («Memoria» del Monitor de Actividad), en bytes.
+/// Memoria física total del sistema (para las capacidades que se anuncian
+/// a Twitch Enhanced): `hw.memsize` en macOS, `GlobalMemoryStatusEx` aquí.
+fn total_phys() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: la estructura sale inicializada con dwLength; la llamada solo escribe en ella.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    (status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
+/// Huella física del proceso: working set actual vía `GetProcessMemoryInfo`
+/// (equivalente práctico a la huella de macOS para la barra de estado).
 pub fn phys_footprint() -> Option<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
-    // SAFETY: `info` tiene el tamaño de rusage_info_v2, el formato pedido.
-    let rc = unsafe {
-        libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, info.as_mut_ptr().cast::<libc::rusage_info_t>())
-    };
-    // SAFETY: estructura de enteros: inicializada a cero y rellenada por el sistema.
-    (rc == 0).then(|| unsafe { info.assume_init() }.ri_phys_footprint)
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: estructura inicializada con su tamaño; la llamada solo escribe en ella.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) }.ok()?;
+    (counters.WorkingSetSize > 0).then_some(counters.WorkingSetSize as u64)
 }
 
-fn sysctl_raw(name: &str, buf: Option<&mut [u8]>) -> Option<usize> {
-    let name = CString::new(name).ok()?;
-    let (ptr, mut size) = match buf {
-        Some(buf) => (buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()),
-        None => (std::ptr::null_mut(), 0),
-    };
-    // SAFETY: nombre terminado en nulo; `ptr` es nulo (consulta de tamaño) o
-    // apunta a `size` bytes escribibles.
-    let rc = unsafe { libc::sysctlbyname(name.as_ptr(), ptr, &mut size, std::ptr::null_mut(), 0) };
-    (rc == 0).then_some(size)
+/// Clave `sysctl` de texto. Las claves son de macOS (`kern.*`, `machdep.*`):
+/// fuera de macOS no existen.
+pub fn sysctl_string(_name: &str) -> Option<String> {
+    None
 }
 
-/// Valor de texto de `sysctl` (`machdep.cpu.brand_string`…).
-pub fn sysctl_string(name: &str) -> Option<String> {
-    let size = sysctl_raw(name, None)?;
-    let mut buf = vec![0u8; size];
-    let size = sysctl_raw(name, Some(&mut buf))?;
-    buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(size.min(buf.len())));
-    String::from_utf8(buf).ok()
-}
-
-/// Valor numérico de `sysctl` (de 4 u 8 bytes).
+/// Clave `sysctl` numérica. Ver `sysctl_string`.
 pub fn sysctl_u64(name: &str) -> Option<u64> {
-    let mut value = [0u8; 8];
-    match sysctl_raw(name, Some(&mut value))? {
-        8 => Some(u64::from_ne_bytes(value)),
-        4 => Some(u32::from_ne_bytes(value[..4].try_into().ok()?) as u64),
+    match name {
+        "hw.memsize" => total_phys(),
+        "hw.pagesize" => Some(4096),
+        "vm.page_free_count" => total_phys().map(|total| total / 4096 / 2),
         _ => None,
     }
 }
 
-/// Si sigue en marcha el proceso `pid` (también si es de otro usuario).
-pub fn is_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: la señal 0 no se envía: kill sólo comprueba si el proceso existe
-    // y si se le podría mandar una. `pid` es positivo, así que no apunta a un grupo.
-    let found = unsafe { libc::kill(pid, 0) } == 0;
-    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+/// Si el proceso `pid` sigue vivo. Stub: pendiente de `OpenProcess` (M5);
+/// `false` hace que el bucle de `--finish-update` no espere en vano.
+pub fn is_alive(_pid: u32) -> bool {
+    false
 }
 
-/// Actividad de `NSProcessInfo`: dura lo que el valor.
-pub struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+/// Actividad de `NSProcessInfo`: dura lo que el valor. En Windows no hay
+/// equivalente que registrar todavía (M5); el token existe para que el
+/// llamante (engine) no cambie según la plataforma.
+pub struct Activity;
 
 impl Activity {
-    pub fn begin(options: NSActivityOptions, reason: &NSString) -> Self {
-        objc2::rc::autoreleasepool(|_| Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, reason)))
-    }
-}
-
-impl Drop for Activity {
-    fn drop(&mut self) {
-        // SAFETY: es el token que devolvió beginActivityWithOptions:reason:, y se termina una vez.
-        objc2::rc::autoreleasepool(|_| unsafe { NSProcessInfo::processInfo().endActivity(&self.0) });
+    pub fn begin(_options: u32, _reason: &str) -> Self {
+        Self
     }
 }

@@ -1784,18 +1784,9 @@ struct LiveActivity {
 
 impl LiveActivity {
     fn start(keep_display: bool) -> Self {
-        // La actividad de energía es de NSProcessInfo (macOS); fuera de macOS
-        // el token existe pero no registra nada hasta M5.
-        #[cfg(target_os = "macos")]
-        let activity = {
-            use objc2_foundation::{NSActivityOptions, ns_string};
-            let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
-            if keep_display {
-                options |= NSActivityOptions::IdleDisplaySleepDisabled;
-            }
-            platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"))
-        };
-        #[cfg(not(target_os = "macos"))]
+        // En Windows el token de actividad no registra nada (sin NSProcessInfo):
+        // existe para que el ciclo de vida del motor no cambie por plataforma.
+        let _ = keep_display;
         let activity = platform::process::Activity::begin(0, "Grabación o transmisión en curso");
         Self { _activity: activity, keeps_display: keep_display }
     }

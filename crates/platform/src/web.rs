@@ -1,270 +1,249 @@
-//! WebKit: página web en una ventana fuera de pantalla con instantáneas.
-//! Todo en el hilo principal (los tipos de AppKit/WebKit no son `Send`).
+//! Fuente web con WebView2 (Windows): el equivalente al `WKWebView`
+//! fuera de pantalla de macOS. Corre en un hilo STA propio con su ventana
+//! oculta y bomba de mensajes; la página se navega una vez y cada captura
+//! sale por `Page.captureScreenshot` (DevTools), decodificada a BGRA y
+//! entregada al llamante (el engine la publica en el `FrameSlot`).
+//!
+//! Cadencia de captura: como mucho cada 200 ms y solo si hay quien mira
+//! (`active`), que es lo que el bucle de captura comprueba en cada vuelta.
 
-use block2::RcBlock;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSImage, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
-};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSError, NSNumber, NSObjectNSKeyValueCoding, NSString, NSURL, NSURLRequest, ns_string};
-use objc2_web_kit::{
-    WKAudiovisualMediaTypes, WKInactiveSchedulingPolicy, WKNavigationDelegate, WKSnapshotConfiguration, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
-};
-use std::sync::Arc;
+use crate::cv::{BufferPool, ColorMatrix, PixelBuffer};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::CoInitializeEx;
+use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+use webview2_com::{
+    CallDevToolsProtocolMethodCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    wait_with_pump,
+};
 
-pub struct NavIvars {
-    terminated: Arc<AtomicBool>,
+type Res<T> = Result<T, String>;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-define_class!(
-    // SAFETY: NSObject no tiene requisitos de subclase; sólo se usa en el hilo principal.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "MiduliveWebNavDelegate"]
-    #[ivars = NavIvars]
-    struct NavDelegate;
-
-    // SAFETY: NSObjectProtocol no tiene requisitos adicionales.
-    unsafe impl NSObjectProtocol for NavDelegate {}
-
-    // SAFETY: firma idéntica a la de WKNavigationDelegate.
-    unsafe impl WKNavigationDelegate for NavDelegate {
-        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-        fn web_content_terminated(&self, _view: &WKWebView) {
-            self.ivars().terminated.store(true, Ordering::Release);
-        }
-    }
-);
-
-impl NavDelegate {
-    fn new(mtm: MainThreadMarker, terminated: Arc<AtomicBool>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(NavIvars { terminated });
-        // SAFETY: `init` de NSObject sobre instancia recién reservada.
-        unsafe { msg_send![super(this), init] }
-    }
+extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: proc de ventana estándar; todo lo no tratado va a DefWindowProcW.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Página cargada en una ventana sin bordes fuera de pantalla.
-pub struct WebPage {
-    window: Retained<NSWindow>,
-    view: Retained<WKWebView>,
-    _delegate: Retained<NavDelegate>,
-    terminated: Arc<AtomicBool>,
-    snapshot: Retained<WKSnapshotConfiguration>,
-    completion: RcBlock<dyn Fn(*mut NSImage, *mut NSError)>,
-}
-
-/// Activa o desactiva la detección de oclusión (método privado, si existe).
-/// Fuera de pantalla la ventana cuenta como tapada y WebKit pausa animaciones,
-/// vídeos y requestAnimationFrame.
-fn set_awake(view: &WKWebView, awake: bool) {
-    let selector = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
-    // SAFETY: respondsToSelector: es de NSObject; el método privado sólo se
-    // llama si existe, con su firma (BOOL) → void.
+fn create_hidden_window(width: u32, height: u32) -> Res<HWND> {
+    // SAFETY: clase y ventana del propio hilo; la ventana nunca se muestra.
     unsafe {
-        let responds: bool = objc2::msg_send![view, respondsToSelector: selector];
-        if responds {
-            let _: () = objc2::msg_send![view, _setWindowOcclusionDetectionEnabled: !awake];
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
+            .map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(window_proc),
+            hInstance: HINSTANCE(module.0),
+            lpszClassName: w!("MiduliveWebView"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            w!("MiduliveWebView"),
+            w!("MiduliveWebView"),
+            WS_POPUP,
+            -32000,
+            -32000,
+            width as i32,
+            height as i32,
+            None,
+            None,
+            Some(HINSTANCE(module.0)),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW: {e}"))?;
+        if hwnd.0.is_null() {
+            return Err("CreateWindowExW returned null".to_string());
+        }
+        // Oculta del todo el compositor no produce frames para capturar:
+        // se muestra sin activar, fuera de la pantalla visible.
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Ok(hwnd)
+    }
+}
+
+/// Ejecuta la captura hasta que `cancelled` se pone a `true` (bloqueante:
+/// el engine la corre en su propio hilo). `publish` recibe cada frame.
+pub fn run_web_capture<F: FnMut(PixelBuffer) + Send>(
+    url: &str,
+    width: u32,
+    height: u32,
+    cancelled: &AtomicBool,
+    active: &AtomicBool,
+    mut publish: F,
+) -> Res<()> {
+    // SAFETY: todo el uso de WebView2 y de la ventana ocurre en este hilo
+    // con su apartamento STA y su bomba de mensajes, como exige el control.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hwnd = create_hidden_window(width, height)?;
+
+        let (env_tx, env_rx) = mpsc::channel();
+        CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            None,
+            &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result: windows::core::Result<()>, env: Option<ICoreWebView2Environment>| {
+                let _ = env_tx.send(result.ok().and_then(|()| env));
+                Ok(())
+            })),
+        )
+        .map_err(|e| format!("CreateCoreWebView2EnvironmentWithOptions: {e}"))?;
+        let environment = wait_with_pump(env_rx)
+            .map_err(|e| format!("WebView2 environment: {e:?}"))?
+            .ok_or("WebView2 environment creation failed")?;
+
+        let (ctl_tx, ctl_rx) = mpsc::channel();
+        environment
+            .CreateCoreWebView2Controller(
+                hwnd,
+                &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result: windows::core::Result<()>, controller: Option<ICoreWebView2Controller>| {
+                    let _ = ctl_tx.send(result.ok().and_then(|()| controller));
+                    Ok(())
+                })),
+            )
+            .map_err(|e| format!("CreateCoreWebView2Controller: {e}"))?;
+        let controller = wait_with_pump(ctl_rx)
+            .map_err(|e| format!("WebView2 controller: {e:?}"))?
+            .ok_or("WebView2 controller creation failed")?;
+        let mut bounds = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+        controller
+            .Bounds(&mut bounds)
+            .map_err(|e| format!("controller bounds: {e}"))?;
+        let core = controller.CoreWebView2().map_err(|e| format!("CoreWebView2: {e}"))?;
+
+        let navigated = std::sync::Arc::new(AtomicBool::new(false));
+        {
+            let navigated = navigated.clone();
+            let mut _nav_token: i64 = 0;
+            core.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                navigated.store(true, Ordering::Release);
+                Ok(())
+            })), &mut _nav_token)
+            .map_err(|e| format!("add_NavigationCompleted: {e}"))?;
+        }
+        let url_wide = wide(url);
+        core.Navigate(PCWSTR(url_wide.as_ptr())).map_err(|e| format!("Navigate: {e}"))?;
+
+        let (shot_tx, shot_rx) = mpsc::channel::<String>();
+        let mut inflight = false;
+        let mut last_shot = Instant::now() - Duration::from_millis(200);
+        let mut msg = MSG::default();
+        while !cancelled.load(Ordering::Relaxed) {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if let Ok(json) = shot_rx.try_recv() {
+                inflight = false;
+                if active.load(Ordering::Relaxed)
+                    && let Some(frame) = screenshot_to_frame(&json)
+                {
+                    publish(frame);
+                }
+            }
+            if navigated.load(Ordering::Relaxed)
+                && active.load(Ordering::Relaxed)
+                && !inflight
+                && last_shot.elapsed() >= Duration::from_millis(200)
+            {
+                inflight = true;
+                last_shot = Instant::now();
+                let tx = shot_tx.clone();
+                let params = format!(
+                    "{{\"format\":\"png\",\"fromSurface\":true,\"clip\":{{\"x\":0,\"y\":0,\"width\":{width},\"height\":{height},\"scale\":1}}}}"
+                );
+                let params_wide = wide(&params);
+                let method_wide = wide("Page.captureScreenshot");
+                let requested = core.CallDevToolsProtocolMethod(
+                    PCWSTR(method_wide.as_ptr()),
+                    PCWSTR(params_wide.as_ptr()),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result: windows::core::Result<()>, data: String| {
+                        if result.is_ok() {
+                            let _ = tx.send(data);
+                        }
+                        Ok(())
+                    })),
+                );
+                if let Err(e) = &requested {
+                    // Sin captura esta vez; se reintenta en el siguiente ciclo.
+                    inflight = false;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = controller.Close();
+        let _ = DestroyWindow(hwnd);
+        let _ = POINT { x: 0, y: 0 };
+        Ok(())
+    }
+}
+
+/// Extrae el PNG en base64 de la respuesta DevTools y lo pasa a BGRA.
+fn screenshot_to_frame(json: &str) -> Option<PixelBuffer> {
+    let start = json.find("\"data\":\"")? + "\"data\":\"".len();
+    let end = json[start..].find('"')? + start;
+    let png = base64_decode(&json[start..end])?;
+    let image = image::load_from_memory(&png).ok()?.to_rgba8();
+    let (w, h) = (image.width(), image.height());
+    let mut pool = BufferPool::new(w, h, crate::cv::FORMAT_BGRA, ColorMatrix::Bt709)?;
+    let mut frame = pool.next_mut()?;
+    {
+        let mut lock = frame.lock()?;
+        let plane = lock.plane_mut(0)?;
+        for y in 0..h as usize {
+            let src = &image.as_raw()[y * w as usize * 4..(y + 1) * w as usize * 4];
+            let dst = &mut plane.data[y * plane.stride..y * plane.stride + src.len()];
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
         }
     }
+    Some(frame.into_shared())
 }
 
-impl WebPage {
-    /// Crea la página (sin cargar nada) de `size` puntos. `user_script` se
-    /// inyecta al final de cada documento. `on_snapshot` recibe cada instantánea
-    /// (en el hilo principal), o `None` si falla.
-    pub fn open(
-        mtm: MainThreadMarker,
-        (w, h): (f64, f64),
-        user_script: Option<&str>,
-        on_snapshot: impl Fn(Option<Retained<CGImage>>) + 'static,
-    ) -> Self {
-        let w = if w.is_finite() { w.clamp(1.0, 8192.0) } else { 1.0 };
-        let h = if h.is_finite() { h.clamp(1.0, 8192.0) } else { 1.0 };
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h));
-        autoreleasepool(|_| {
-            // SAFETY: objetos de AppKit/WebKit creados y usados en el hilo principal
-            // (`mtm`); los métodos privados sólo se llaman si existen, con su firma.
-            unsafe {
-                let config = WKWebViewConfiguration::new(mtm);
-                // Fuera de pantalla WebKit pararía los temporizadores y las animaciones.
-                config.preferences().setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
-                config.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::None);
-                if let Some(source) = user_script {
-                    let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                        WKUserScript::alloc(mtm),
-                        &NSString::from_str(source),
-                        WKUserScriptInjectionTime::AtDocumentEnd,
-                        true,
-                    );
-                    config.userContentController().addUserScript(&script);
-                }
-                let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), rect, &config);
-                let terminated = Arc::new(AtomicBool::new(false));
-                let delegate = NavDelegate::new(mtm, terminated.clone());
-                let nav_proto: &ProtocolObject<dyn WKNavigationDelegate> = ProtocolObject::from_ref(&*delegate);
-                view.setNavigationDelegate(Some(nav_proto));
-                // Fondo transparente: los overlays se componen sobre la escena.
-                view.setValue_forKey(Some(&NSNumber::new_bool(false)), ns_string!("drawsBackground"));
-                // La instantánea es a 1× (un píxel por punto): sin esto WebKit mantiene la
-                // página a la escala de la pantalla (Retina 2×), con el cuádruple de
-                // píxeles en memoria y en cada repintado para dar la misma imagen.
-                let one_x = objc2::sel!(_setOverrideDeviceScaleFactor:);
-                let overridden: bool = objc2::msg_send![&*view, respondsToSelector: one_x];
-                if overridden {
-                    let _: () = objc2::msg_send![&*view, _setOverrideDeviceScaleFactor: 1.0f64];
-                }
-                set_awake(&view, true);
-
-                // Ventana sin bordes lejos de cualquier pantalla pero dentro del espacio de
-                // coordenadas de 16 bits con signo de WindowServer ([-32768, 32767]).
-                let frame = CGRect::new(CGPoint::new(-16000.0 - w, -16000.0 - h), CGSize::new(w, h));
-                let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                    NSWindow::alloc(mtm),
-                    frame,
-                    NSWindowStyleMask::Borderless,
-                    NSBackingStoreType::Buffered,
-                    false,
-                );
-                window.setReleasedWhenClosed(false);
-                window.setOpaque(false);
-                window.setBackgroundColor(Some(&NSColor::clearColor()));
-                window.setHasShadow(false);
-                window.setIgnoresMouseEvents(true);
-                window.setExcludedFromWindowsMenu(true);
-                window.setSharingType(NSWindowSharingType::None);
-                // En todos los escritorios: nunca queda «en otro Space» (y pausada).
-                window.setCollectionBehavior(
-                    NSWindowCollectionBehavior::Transient
-                        | NSWindowCollectionBehavior::IgnoresCycle
-                        | NSWindowCollectionBehavior::CanJoinAllSpaces,
-                );
-                // Al ocultar la app (⌘H) AppKit oculta todas sus ventanas: WebKit daba
-                // la página por oculta, paraba requestAnimationFrame y el overlay se
-                // congelaba en el directo.
-                window.setCanHide(false);
-                window.setContentView(Some(&view));
-                window.setFrame_display(frame, false);
-                window.orderBack(None);
-
-                // Instantáneas a 1×: el ancho se da en puntos y la pantalla puede ser Retina
-                // (con la escala forzada a 1×, la página ya no lo es).
-                let scale = if overridden { 1.0 } else { window.backingScaleFactor().max(1.0) };
-                let snapshot = WKSnapshotConfiguration::new(mtm);
-                snapshot.setRect(rect);
-                snapshot.setAfterScreenUpdates(false);
-                snapshot.setSnapshotWidth(Some(&NSNumber::new_f64(w / scale)));
-
-                // WebKit conserva el bloque hasta terminar la instantánea, incluso si se cierra la página.
-                let completion = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
-                    crate::from_system(|| {
-                        let cg = image
-                            .as_ref()
-                            .and_then(|image| image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None));
-                        on_snapshot(cg);
-                    })
-                });
-                Self { window, view, _delegate: delegate, terminated, snapshot, completion }
-            }
-        })
+/// Base64 estándar (alfabeto HTML): suficiente para el payload DevTools.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
     }
-
-    /// Bandera activada cuando el proceso `WebContent` de la vista termina inesperadamente.
-    pub fn terminated_flag(&self) -> Arc<AtomicBool> {
-        self.terminated.clone()
+    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 4 {
+            return None;
+        }
+        let mut vals = [0u32; 4];
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = value(b)?;
+        }
+        out.push(((vals[0] << 2) | (vals[1] >> 4)) as u8);
+        if chunk[2] != b'=' {
+            out.push((((vals[1] & 0xF) << 4) | (vals[2] >> 2)) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((((vals[2] & 0x3) << 6) | vals[3]) as u8);
+        }
     }
-
-    /// Carga `url` (`file://` da acceso de lectura a su carpeta). `false` si no es válida.
-    pub fn load(&self, url: &str) -> bool {
-        autoreleasepool(|_| {
-            // SAFETY: vista válida en el hilo principal (los tipos no son Send);
-            // se valida que la URL de archivo tenga ruta absoluta no vacía antes
-            // de pasarla a WebKit (`fileURLWithPath:@""` devolvería nil y abortaría).
-            unsafe {
-                if url.starts_with("file://") {
-                    let file = NSURL::URLWithString(&NSString::from_str(url)).or_else(|| {
-                        let raw = url.strip_prefix("file://")?;
-                        if raw.is_empty() || !std::path::Path::new(raw).is_absolute() {
-                            return None;
-                        }
-                        Some(NSURL::fileURLWithPath_isDirectory(&NSString::from_str(raw), false))
-                    });
-                    let Some(file) = file else { return false };
-                    if !file.isFileURL() {
-                        return false;
-                    }
-                    let Some(path) = file.path().map(|p| p.to_string()) else { return false };
-                    if path.is_empty() || !std::path::Path::new(&path).is_absolute() {
-                        return false;
-                    }
-                    let Some(dir) = file.URLByDeletingLastPathComponent() else { return false };
-                    if !dir.isFileURL() {
-                        return false;
-                    }
-                    self.view.loadFileURL_allowingReadAccessToURL(&file, &dir);
-                    true
-                } else if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) {
-                    if nsurl.scheme().is_none() {
-                        return false;
-                    }
-                    self.view.loadRequest(&NSURLRequest::requestWithURL(&nsurl));
-                    true
-                } else {
-                    false
-                }
-            }
-        })
-    }
-
-    /// Despierta o duerme la página: dormida, WebKit la pausa del todo
-    /// (temporizadores, animaciones, render) y no consume.
-    pub fn set_awake(&self, awake: bool) {
-        autoreleasepool(|_| {
-            set_awake(&self.view, awake);
-            // Fuera de pantalla la ventana no siempre cuenta como tapada: retirada,
-            // WebKit pausa la página del todo.
-            if awake {
-                self.window.orderBack(None);
-            } else {
-                self.window.orderOut(None);
-            }
-        });
-    }
-
-    /// Pide una instantánea; llega a `on_snapshot`.
-    pub fn snapshot(&self) {
-        // SAFETY: vista, configuración y bloque válidos; el bloque tiene la firma
-        // que espera WebKit, que lo llama en el hilo principal.
-        autoreleasepool(|_| unsafe {
-            self.view.takeSnapshotWithConfiguration_completionHandler(Some(&self.snapshot), &self.completion)
-        });
-    }
-
-    /// Detiene la carga y cierra la ventana (lo mismo que soltarla).
-    pub fn close(self) {}
-}
-
-impl Drop for WebPage {
-    fn drop(&mut self) {
-        autoreleasepool(|_| {
-            // SAFETY: vista válida en el hilo principal (WebPage no es Send).
-            // Cargar HTML vacío detiene audio y WebSockets aunque una instantánea
-            // colgada mantenga retenida la vista unos segundos más.
-            unsafe {
-                self.view.setNavigationDelegate(None);
-                self.view.stopLoading();
-                self.view.configuration().userContentController().removeAllUserScripts();
-                let _ = self.view.loadHTMLString_baseURL(ns_string!(""), None);
-            }
-            self.window.setContentView(None);
-            self.window.orderOut(None);
-            self.window.close();
-        });
-    }
+    Some(out)
 }

@@ -1,173 +1,128 @@
-//! Botones extra del ratón capturados en todo el sistema, también con la app en
-//! segundo plano (en directo se está en el editor o en el navegador).
+//! Botones extra del ratón capturados en todo el sistema, también con la app
+//! en segundo plano (en directo se está en el editor o en el navegador).
 //!
-//! Un event tap activo se queda con las pulsaciones de los botones asignados:
-//! si sólo escuchara, el navegador también iría atrás o adelante. Crearlo exige
-//! el permiso de Accesibilidad; sin él se pide una vez y se reintenta hasta que
-//! se conceda, sin reiniciar la app.
-//!
-//! Los botones principales nunca pasan por aquí: macOS manda el izquierdo y el
-//! derecho como eventos propios y sólo los demás (`buttonNumber` 2 en adelante:
-//! la rueda, los laterales…) como `OtherMouse*`.
+//! Un hook global `WH_MOUSE_LL` se queda con las pulsaciones de los botones
+//! asignados: si sólo escuchara, la app destino también las recibiría. Los
+//! botones principales nunca pasan por aquí: llegan como eventos propios y
+//! sólo los demás (rueda = 2, laterales = 3/4) como `WM_*BUTTONDOWN`.
+//! Windows no exige permiso de Accesibilidad para este hook.
 
-use std::cell::OnceCell;
-use std::ffi::c_void;
-use std::ptr::{NonNull, null_mut};
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
-
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop};
-use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy,
-    CGEventType, CGPreflightPostEventAccess, CGRequestPostEventAccess,
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DefWindowProcW, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
+    WH_MOUSE_LL, WM_MBUTTONDOWN, WM_XBUTTONDOWN, MSG, MSLLHOOKSTRUCT,
 };
+use windows::core::PCWSTR;
 
 /// Primer botón que se puede asignar (la rueda). Los anteriores son los principales.
 pub const FIRST_EXTRA_BUTTON: i64 = 2;
 
-/// Captura de los botones extra del ratón. El hilo del tap vive lo que la app:
-/// sin botones asignados (ni aprendiendo) deja pasar todas las pulsaciones.
+/// En Windows no hay permiso que pedir para el hook de bajo nivel.
+pub fn has_permission() -> bool {
+    true
+}
+
+pub const PERMISSION_SETTINGS_URL: &str = "";
+
+/// Sin permiso que solicitar fuera de macOS.
+pub fn request_permission() {}
+
+thread_local! {
+    static BUTTONS: RefCell<Arc<AtomicU64>> = RefCell::new(Arc::new(AtomicU64::new(0)));
+    static LEARNING: RefCell<Arc<AtomicBool>> = RefCell::new(Arc::new(AtomicBool::new(false)));
+    static ON_PRESS: RefCell<Option<Box<dyn Fn(i64) + Send>>> = const { RefCell::new(None) };
+}
+
+/// Captura de los botones extra del ratón. El hilo del hook vive lo que la app.
 pub struct MouseButtonHook {
-    /// Bit `n`: el botón `n` se captura.
     buttons: Arc<AtomicU64>,
-    /// Se captura el siguiente botón extra que se pulse, sea cual sea.
     learning: Arc<AtomicBool>,
 }
 
 impl MouseButtonHook {
-    /// `on_press` recibe el `buttonNumber` de macOS de cada pulsación capturada,
-    /// en el hilo del tap: debe volver enseguida o macOS desactiva el tap.
+    /// `on_press` recibe el número de botón de cada pulsación capturada.
+    /// Debe volver enseguida o Windows desactiva el hook por lentitud.
     pub fn start(on_press: impl Fn(i64) + Send + 'static) -> Self {
         let buttons = Arc::new(AtomicU64::new(0));
         let learning = Arc::new(AtomicBool::new(false));
-        let on_press: Box<dyn Fn(i64) + Send> = Box::new(on_press);
-        let (b, l) = (buttons.clone(), learning.clone());
-        let spawned = std::thread::Builder::new()
-            .name("midulive-mouse".into())
-            .spawn(move || run(State { buttons: b, learning: l, on_press, port: OnceCell::new() }));
-        if let Err(e) = spawned {
-            log::warn!("No se pudo crear el hilo del ratón: {e}");
+        let (buttons2, learning2) = (buttons.clone(), learning.clone());
+        let thread = std::thread::Builder::new().name("midulive-mouse-hook".into()).spawn(move || {
+            BUTTONS.with(|b| *b.borrow_mut() = buttons2.clone());
+            LEARNING.with(|l| *l.borrow_mut() = learning2.clone());
+            ON_PRESS.with(|cb| *cb.borrow_mut() = Some(Box::new(on_press)));
+            // SAFETY: el hook se instala en este hilo y su bomba de mensajes
+            // (GetMessage) es la que lo despacha; vive lo que la app.
+            unsafe {
+                let Ok(module) = GetModuleHandleW(PCWSTR::null()) else { return };
+                let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), Some(HINSTANCE(module.0)), 0) else { return };
+                let _ = hook;
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        if thread.is_err() {
+            log::warn!("No se pudo crear el hilo del hook de ratón");
         }
         Self { buttons, learning }
     }
 
-    /// Botones que se capturan. Los principales y los que no caben en la
-    /// máscara se ignoran.
+    /// Botones capturados (números de botón asignados en los ajustes).
     pub fn set_buttons(&self, buttons: impl IntoIterator<Item = i64>) {
         let mask = buttons
             .into_iter()
             .filter(|b| (FIRST_EXTRA_BUTTON..64).contains(b))
-            .fold(0u64, |mask, b| mask | 1 << b);
+            .fold(0u64, |mask, b| mask | (1u64 << b));
         self.buttons.store(mask, Ordering::Relaxed);
     }
 
-    /// Mientras aprende, cualquier botón extra se captura y se notifica.
+    /// Aprendizaje del siguiente botón: captura cualquiera que se pulse.
     pub fn set_learning(&self, on: bool) {
         self.learning.store(on, Ordering::Relaxed);
     }
 }
 
-struct State {
-    buttons: Arc<AtomicU64>,
-    learning: Arc<AtomicBool>,
-    on_press: Box<dyn Fn(i64) + Send>,
-    /// El tap, para reactivarlo si macOS lo desactiva. Sólo se toca en su hilo.
-    port: OnceCell<CFRetained<CFMachPort>>,
-}
-
-impl State {
-    fn captures(&self, button: i64) -> bool {
-        (FIRST_EXTRA_BUTTON..64).contains(&button)
-            && (self.learning.load(Ordering::Relaxed) || self.buttons.load(Ordering::Relaxed) & 1 << button != 0)
+unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: por contrato de WH_MOUSE_LL, `lparam` apunta a un
+    // MSLLHOOKSTRUCT válido durante la llamada; solo se lee para decidir
+    // y el callback se invoca sin retener referencias al puntero.
+    unsafe {
+        if code < 0 {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+        let mouse = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let button = match wparam.0 as u32 {
+            x if x == WM_MBUTTONDOWN => Some(2),
+            x if x == WM_XBUTTONDOWN => Some(if (mouse.mouseData >> 16) == 1 { 3 } else { 4 }),
+            _ => None,
+        };
+        let Some(button) = button else {
+            return CallNextHookEx(None, code, wparam, lparam);
+        };
+        let captured = LEARNING.with(|l| l.borrow().load(Ordering::Relaxed))
+            || BUTTONS.with(|b| (b.borrow().load(Ordering::Relaxed) >> button) & 1 == 1);
+        if captured {
+            ON_PRESS.with(|cb| {
+                if let Some(on_press) = cb.borrow().as_ref() {
+                    on_press(button as i64);
+                }
+            });
+            // Traga la pulsación: la app destino no la recibe.
+            return LRESULT(1);
+        }
+        CallNextHookEx(None, code, wparam, lparam)
     }
 }
 
-fn run(state: State) {
-    // Vive lo que el proceso: el callback lo recibe como puntero.
-    let state: &'static State = Box::leak(Box::new(state));
-    let mask: CGEventMask = [CGEventType::OtherMouseDown, CGEventType::OtherMouseUp, CGEventType::OtherMouseDragged]
-        .iter()
-        .fold(0, |mask, ty| mask | 1 << ty.0);
-    let mut asked = false;
-    let port = loop {
-        // SAFETY: `tap_callback` cumple el contrato de `CGEventTapCallBack` y
-        // `state` es `'static`.
-        let port = unsafe {
-            CGEvent::tap_create(
-                CGEventTapLocation::SessionEventTap,
-                CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::Default,
-                mask,
-                Some(tap_callback),
-                state as *const State as *mut c_void,
-            )
-        };
-        if let Some(port) = port {
-            break port;
-        }
-        if !asked && !CGPreflightPostEventAccess() {
-            log::info!("Botones del ratón: falta el permiso de Accesibilidad, se pide");
-            CGRequestPostEventAccess();
-        }
-        asked = true;
-        std::thread::sleep(Duration::from_secs(2));
-    };
-    log::info!("Botones del ratón: capturando");
-    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&port), 0) else {
-        log::warn!("Botones del ratón: no se pudo crear la fuente del run loop");
-        return;
-    };
-    let Some(run_loop) = CFRunLoop::current() else {
-        return;
-    };
-    run_loop.add_source(Some(&source), crate::consts::kCFRunLoopCommonModes());
-    CGEvent::tap_enable(&port, true);
-    let _ = state.port.set(port);
-    CFRunLoop::run();
-}
-
-/// SAFETY: macOS la llama en el hilo de `run` con el `user_info` que se le dio
-/// (un `&'static State`) y un evento válido mientras dure la llamada.
-unsafe extern "C-unwind" fn tap_callback(
-    _proxy: CGEventTapProxy,
-    ty: CGEventType,
-    event: NonNull<CGEvent>,
-    user_info: *mut c_void,
-) -> *mut CGEvent {
-    let pass = event.as_ptr();
-    crate::from_system_or(pass, || {
-        // SAFETY: ver el comentario de la función.
-        let state = unsafe { &*(user_info as *const State) };
-        if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
-            if let Some(port) = state.port.get() {
-                CGEvent::tap_enable(port, true);
-            }
-            return pass;
-        }
-        // SAFETY: ver el comentario de la función.
-        let button = CGEvent::integer_value_field(Some(unsafe { event.as_ref() }), CGEventField::MouseEventButtonNumber);
-        if !state.captures(button) {
-            return pass;
-        }
-        if ty == CGEventType::OtherMouseDown {
-            (state.on_press)(button);
-        }
-        // Ni la pulsación ni su arrastre o su soltar llegan a otras apps.
-        null_mut()
-    })
-}
-
-/// Midulive tiene el permiso de Accesibilidad que necesita el event tap.
-pub fn has_permission() -> bool {
-    CGPreflightPostEventAccess()
-}
-
-/// Panel de Accesibilidad de Ajustes del Sistema.
-pub const PERMISSION_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
-
-/// Pide el permiso de Accesibilidad. macOS sólo muestra su aviso la primera
-/// vez, pero así Midulive sale en la lista del panel aunque se quitara de ella.
-pub fn request_permission() {
-    CGRequestPostEventAccess();
+// DefWindowProcW no se usa directamente (el hilo solo bombea mensajes del
+// hook); se referencia para dejar claro el contrato del hook proc.
+#[allow(dead_code)]
+fn _def_proc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

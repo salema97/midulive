@@ -31,16 +31,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 pub enum Phase {
     /// Sin versión nueva, o sin buscarla todavía.
     Idle,
-    /// Hay una versión nueva: el botón la ofrece.
+    /// Hay una versión nueva: el botón abre su página de descarga.
     Available,
-    /// Descargando y verificando (fracción descargada, de 0 a 1).
-    Downloading(f32),
-    /// Descargada y verificada; espera a que acabe el directo para reiniciar.
-    Ready(PathBuf),
-    /// Ya está en su sitio: la app se cierra para abrir la nueva.
-    Installing,
-    /// Falló la descarga o la instalación: el botón lo reintenta.
-    Failed(SharedString),
 }
 
 pub struct Updater {
@@ -49,23 +41,13 @@ pub struct Updater {
     /// Búsqueda automática (Ajustes → General).
     auto: bool,
     checking: bool,
-    /// La app abierta y, si no se puede reemplazar desde aquí, por qué.
-    app: Option<PathBuf>,
-    blocker: Option<&'static str>,
     main: WeakEntity<MainView>,
     window: Option<AnyWindowHandle>,
 }
 
-enum Download {
-    Progress(f32),
-    Done(anyhow::Result<PathBuf>),
-}
-
 impl Updater {
     pub fn new(auto: bool, main: WeakEntity<MainView>) -> Self {
-        let app = update::running_app();
-        let blocker = update::install_blocker(app.as_deref());
-        Self { release: None, phase: Phase::Idle, auto, checking: false, app, blocker, main, window: None }
+        Self { release: None, phase: Phase::Idle, auto, checking: false, main, window: None }
     }
 
     /// Empieza a buscar versiones nuevas. Sólo desde la app instalada: con
@@ -73,11 +55,6 @@ impl Updater {
     pub fn start(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
         self.whats_new(cx);
-        let Some(app) = self.app.clone() else { return };
-        if let Some(error) = update::take_failure() {
-            self.toast(Notification::warning(error).title(tr("No se pudo actualizar", "Couldn't update")), cx);
-        }
-        cx.background_spawn(async move { update::clean_leftovers(&app) }).detach();
         cx.spawn(async move |this, cx| {
             let mut wait = FIRST_CHECK;
             loop {
@@ -98,7 +75,7 @@ impl Updater {
 
     pub fn set_auto(&mut self, on: bool, cx: &mut Context<Self>) {
         self.auto = on;
-        if on && self.release.is_none() && self.app.is_some() {
+        if on && self.release.is_none() {
             self.check(false, cx);
         }
     }
@@ -128,7 +105,7 @@ impl Updater {
             Ok(Some(release)) => {
                 let new = self.release.as_ref() != Some(&release);
                 // Una descarga en curso o terminada sigue con la versión que tenía.
-                if new && matches!(self.phase, Phase::Idle | Phase::Available | Phase::Failed(_)) {
+                if new {
                     log::info!("Versión nueva disponible: Midulive {}", release.version);
                     self.release = Some(release);
                     self.phase = Phase::Available;
@@ -167,98 +144,12 @@ impl Updater {
         }
     }
 
-    /// El botón: descarga e instala, reinicia o reintenta. Si la app no se puede
-    /// reemplazar desde aquí, abre la página de la versión para bajarla a mano.
+    /// El botón: abre la página de la release para descargar el instalador
+    /// nuevo (en Windows la actualización es manual, como en omnibar-app).
     pub fn activate(&mut self, cx: &mut Context<Self>) {
-        let Some(release) = self.release.clone() else { return };
-        if self.blocker.is_some() {
+        if let Some(release) = &self.release {
             cx.open_url(&release.page);
-            return;
         }
-        if self.is_live(cx) {
-            return;
-        }
-        match self.phase.clone() {
-            Phase::Available | Phase::Failed(_) => self.download(release, cx),
-            Phase::Ready(new_app) => self.install(new_app, cx),
-            Phase::Idle | Phase::Downloading(_) | Phase::Installing => {}
-        }
-    }
-
-    fn download(&mut self, release: Release, cx: &mut Context<Self>) {
-        let Some(app) = self.app.clone() else { return };
-        self.phase = Phase::Downloading(0.);
-        cx.notify();
-        let (tx, rx) = async_channel::unbounded();
-        let spawned = std::thread::Builder::new().name("update".into()).spawn(move || {
-            let mut shown = None;
-            let result = update::prepare(&release, &app, &mut |got, total| {
-                let Some(total) = total.filter(|&total| total > 0) else { return };
-                // Un aviso por punto porcentual, no uno por lectura.
-                let percent = got * 100 / total;
-                if shown != Some(percent) {
-                    shown = Some(percent);
-                    let _ = tx.send_blocking(Download::Progress(got as f32 / total as f32));
-                }
-            });
-            let _ = tx.send_blocking(Download::Done(result));
-        });
-        if let Err(error) = spawned {
-            return self.fail(anyhow::anyhow!(error), cx);
-        }
-        cx.spawn(async move |this, cx| {
-            while let Ok(message) = rx.recv().await {
-                let done = matches!(message, Download::Done(_));
-                if this.update(cx, |u, cx| u.downloaded(message, cx)).is_err() || done {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn downloaded(&mut self, message: Download, cx: &mut Context<Self>) {
-        match message {
-            Download::Progress(fraction) => {
-                if matches!(self.phase, Phase::Downloading(_)) {
-                    self.phase = Phase::Downloading(fraction);
-                    cx.notify();
-                }
-            }
-            Download::Done(Ok(new_app)) => self.install(new_app, cx),
-            Download::Done(Err(error)) => self.fail(error, cx),
-        }
-    }
-
-    /// Pone la versión nueva en su sitio y cierra la app, que se vuelve a abrir
-    /// sola. En directo, espera a que se pulse otra vez cuando acabe.
-    fn install(&mut self, new_app: PathBuf, cx: &mut Context<Self>) {
-        let (Some(app), Some(release)) = (self.app.clone(), self.release.clone()) else { return };
-        if self.is_live(cx) {
-            self.phase = Phase::Ready(new_app);
-            cx.notify();
-            return;
-        }
-        if let Err(error) = update::install_when_closed(&new_app, &app) {
-            return self.fail(error, cx);
-        }
-        log::info!("Midulive {} lista: se instala al cerrar la app", release.version);
-        self.phase = Phase::Installing;
-        cx.notify();
-        cx.defer(|cx| cx.dispatch_action(&super::Quit));
-    }
-
-    fn fail(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
-        log::warn!("No se pudo actualizar Midulive: {error:#}");
-        if let Some(app) = self.app.clone() {
-            cx.background_spawn(async move { update::clean_leftovers(&app) }).detach();
-        }
-        self.phase = Phase::Failed(format!("{error:#}").into());
-        cx.notify();
-        self.toast(
-            Notification::warning(format!("{error:#}")).title(tr("No se pudo actualizar", "Couldn't update")),
-            cx,
-        );
     }
 
     /// Si el perfil se usó por última vez con una versión anterior, enseña lo
@@ -551,51 +442,21 @@ fn capitalize(text: &str) -> String {
 }
 
 /// Botón de la barra superior, si hay una versión nueva.
-pub fn button(updater: &Entity<Updater>, live: bool, cx: &App) -> Option<AnyElement> {
+pub fn button(updater: &Entity<Updater>, _live: bool, cx: &App) -> Option<AnyElement> {
     let u = updater.read(cx);
     let release = u.release.as_ref()?;
     let version = release.version.to_string();
     let accent = palette::accent();
-    let wait_live = tr(
-        "Podrás actualizar cuando termine el directo o la grabación.",
-        "You can update when the stream or recording ends.",
-    );
     let (label, hint, enabled): (SharedString, SharedString, bool) = match &u.phase {
         Phase::Idle => return None,
-        Phase::Available | Phase::Failed(_) if u.blocker.is_some() => (
-            tr("Actualizar", "Update").into(),
-            format!("{} {}", u.blocker.unwrap_or_default(), tr("Se abrirá su página para descargarla.", "Its page will open so you can download it.")).into(),
-            true,
-        ),
-        Phase::Available if live => (tr("Actualizar", "Update").into(), wait_live.into(), false),
         Phase::Available => (
             tr("Actualizar", "Update").into(),
-            tr("Descarga la versión nueva y reinicia Midulive.", "Downloads the new version and restarts Midulive.").into(),
+            tr("Abre la página de la versión nueva para descargarla.", "Opens the new version's page to download it.").into(),
             true,
         ),
-        Phase::Downloading(fraction) => (
-            format!("{} %", (fraction * 100.).floor() as u32).into(),
-            trf!("Descargando Midulive {version}…", "Downloading Midulive {version}…").into(),
-            false,
-        ),
-        Phase::Ready(_) if live => (tr("Reiniciar", "Restart").into(), wait_live.into(), false),
-        Phase::Ready(_) => (
-            tr("Reiniciar", "Restart").into(),
-            trf!("Reinicia Midulive en la versión {version}.", "Restarts Midulive on version {version}.").into(),
-            true,
-        ),
-        Phase::Installing => (tr("Reiniciando…", "Restarting…").into(), SharedString::default(), false),
-        Phase::Failed(error) => (
-            tr("Reintentar", "Retry").into(),
-            trf!("No se pudo actualizar: {error}", "Couldn't update: {error}").into(),
-            !live,
-        ),
     };
-    let progress = match u.phase {
-        Phase::Downloading(fraction) => Some(fraction.clamp(0., 1.)),
-        _ => None,
-    };
-    let failed = matches!(u.phase, Phase::Failed(_));
+    let progress: Option<f32> = None;
+    let failed = false;
     let color = if failed { palette::warn() } else { accent };
     let mut tip = vec![trf!("Midulive {version}", "Midulive {version}")];
     tip.extend(highlights(&release.notes));

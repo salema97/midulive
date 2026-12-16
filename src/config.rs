@@ -268,15 +268,9 @@ impl EncoderKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            EncoderKind::H264Hardware => {
-                if cfg!(windows) { "Media Foundation H.264 (hardware)" } else { "Apple VT H.264 (hardware)" }
-            }
-            EncoderKind::H264Software => {
-                if cfg!(windows) { "Media Foundation H.264 (software)" } else { "Apple VT H.264 (software)" }
-            }
-            EncoderKind::HevcHardware => {
-                if cfg!(windows) { "Media Foundation HEVC (hardware, Enhanced RTMP)" } else { "Apple VT HEVC (hardware, Enhanced RTMP)" }
-            }
+            EncoderKind::H264Hardware => "Media Foundation H.264 (hardware)",
+            EncoderKind::H264Software => "Media Foundation H.264 (software)",
+            EncoderKind::HevcHardware => "Media Foundation HEVC (hardware, Enhanced RTMP)",
         }
     }
 
@@ -2046,8 +2040,6 @@ impl Config {
     /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
     pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
         use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Un guardado de fondo y el de salir pueden coincidir: con el mismo
         // temporal, uno truncaría el que el otro está a punto de renombrar, o un
         // clon antiguo en segundo plano pisaría uno más reciente.
@@ -2063,15 +2055,11 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        // Permisos 0600 donde existen (Unix); en Windows el archivo hereda
-        // los de la carpeta del usuario, que es donde ya vive la config.
+        // En Windows el archivo hereda los permisos de la carpeta del
+        // usuario, que es donde ya vive la config (sin modo 0600 de Unix).
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        options.mode(0o600);
         let mut file = options.open(&tmp)?;
-        #[cfg(unix)]
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         file.write_all(&data)?;
         file.sync_all()?;
         std::fs::rename(&tmp, &path)?;

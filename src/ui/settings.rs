@@ -110,7 +110,7 @@ fn section_lead(ix: usize) -> &'static str {
         0 => tr("Adónde va el directo y con qué clave.", "Where your stream goes, and with which key."),
         1 => tr("Cómo se codifican el vídeo y el audio de la emisión.", "How the stream's video and audio are encoded."),
         2 => tr("Resolución, fotogramas y lienzo vertical.", "Resolution, frame rate and the vertical canvas."),
-        3 => tr("Micrófono y sonido del Mac.", "Microphone and Mac sound."),
+        3 => tr("Micrófono y sonido del sistema.", "Microphone and system sound."),
         4 => tr("Dónde y con qué calidad se guardan las grabaciones.", "Where recordings go, and at what quality."),
         _ => tr("Idioma, notificaciones y botones del ratón.", "Language, notifications and mouse buttons."),
     }
@@ -773,8 +773,8 @@ impl SettingsView {
                 )
                 .child(footnote(
                     tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
+                        "Las claves se guardan sólo en este equipo (carpeta del usuario).",
+                        "Keys are stored only on this computer (user folder).",
                     ),
                     cx,
                 )),
@@ -1250,20 +1250,12 @@ impl SettingsView {
                 cx,
             ))
             .child(group(
-                tr("Sonido del Mac", "Mac sound"),
+                tr("Sonido del sistema", "System sound"),
                 [row(
                     tr("Audio del sistema", "System audio"),
                     Some(tr(
-                        if cfg!(windows) {
-                            "Captura lo que suena en el sistema (audio del escritorio por WASAPI). El audio de Midulive se excluye."
-                        } else {
-                            "Captura lo que suena en el Mac (requiere el permiso de grabación de pantalla). El audio de Midulive se excluye."
-                        },
-                        if cfg!(windows) {
-                            "Captures what plays on the system (desktop audio via WASAPI). Midulive's own audio is left out."
-                        } else {
-                            "Captures what plays on the Mac (needs the screen recording permission). Midulive's own audio is left out."
-                        },
+                        "Captura lo que suena en el sistema (audio del escritorio por WASAPI). El audio de Midulive se excluye.",
+                        "Captures what plays on the system (desktop audio via WASAPI). Midulive's own audio is left out.",
                     )),
                     Switch::new("system-enabled").checked(audio.system_enabled).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.audio.system_enabled = *on;

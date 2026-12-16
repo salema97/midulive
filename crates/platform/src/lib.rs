@@ -1,138 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright © 2026 Miguel Ángel Durán (midudev). Additional terms under
 // section 7 of the license (attribution, trademarks): see NOTICE.md.
-//! Capa segura sobre los frameworks de macOS que usa Midulive.
+//! Capa segura sobre las APIs de Windows que usa Midulive (fork solo-Windows).
 //!
-//! Todo el código `unsafe` del proyecto vive en este crate: llamadas FFI
-//! (VideoToolbox, AudioToolbox, CoreMedia, IOKit, libc), métodos de
-//! Objective-C que `objc2` todavía marca como `unsafe` (no auditados),
-//! delegados (`define_class!`) y el acceso a la memoria de los `CVPixelBuffer`.
+//! Todo el código `unsafe` del proyecto vive en este crate: llamadas a
+//! Media Foundation (captura de dispositivos y de ficheros, codificadores
+//! H.264/HEVC/AAC), DXGI (duplicación de escritorio), Graphics Capture,
+//! WASAPI (micrófono y audio del sistema), WebView2 y el hook global de
+//! ratón. La aplicación (`midulive`) declara `#![forbid(unsafe_code)]` y
+//! sólo usa estas APIs seguras.
 //!
-//! Cada función pública es segura con cualquier argumento: los requisitos de
-//! cada llamada se comprueban o se garantizan aquí, y cada bloque `unsafe`
-//! explica por qué es correcto. La aplicación (`midulive`) declara
-//! `#![forbid(unsafe_code)]` y sólo usa estas APIs.
+//! Cada función pública es segura con cualquier argumento: los requisitos
+//! de cada llamada se comprueban o se garantizan aquí, y cada bloque
+//! `unsafe` explica por qué es correcto. La lectura de memoria de otros
+//! procesos no existe: los frames llegan como texturas propias copiadas a
+//! buffers CPU (`cv::PixelBuffer`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-// Implementación completa solo en macOS, donde están los frameworks.
-// En el resto de plataformas (Windows: docs/WINDOWS-PORT.md) este crate
-// expone por ahora una superficie vacía: las implementaciones llegarán
-// módulo a módulo detrás de esta misma API segura, sin romper macOS.
-#[cfg(target_os = "macos")]
+/// Codificador AAC (Media Foundation).
 pub mod aac;
-#[cfg(windows)]
-#[path = "aac_windows.rs"]
-pub mod aac;
-#[cfg(target_os = "macos")]
-pub mod av;
-#[cfg(target_os = "macos")]
+/// Captura del sistema: duplicación DXGI, ventana (Graphics Capture),
+/// cámara/micrófono/fichero (Media Foundation) y audio WASAPI.
 pub mod capture;
-#[cfg(not(target_os = "macos"))]
-#[path = "capture_windows.rs"]
-pub mod capture;
-#[cfg(target_os = "macos")]
-pub mod cf;
-#[cfg(target_os = "macos")]
+/// Color y enumeración de pantallas (lectura pura + DXGI).
 pub mod cg;
-#[cfg(not(target_os = "macos"))]
-#[path = "cg_windows.rs"]
-pub mod cg;
-#[cfg(target_os = "macos")]
-pub mod ci;
-#[cfg(target_os = "macos")]
-pub mod cm;
-#[cfg(target_os = "macos")]
-pub mod consts;
-#[cfg(target_os = "macos")]
+/// Buffers de frame en CPU (`PixelBuffer`/`BufferPool`).
 pub mod cv;
-#[cfg(not(target_os = "macos"))]
-#[path = "cv_windows.rs"]
-pub mod cv;
-#[cfg(target_os = "macos")]
+/// Operaciones de archivo que `std` no ofrece.
 pub mod fs;
-#[cfg(not(target_os = "macos"))]
-#[path = "fs_windows.rs"]
-pub mod fs;
-#[cfg(target_os = "macos")]
+/// Botones extra del ratón capturados en todo el sistema (hook global).
 pub mod input;
-#[cfg(not(target_os = "macos"))]
-#[path = "input_windows.rs"]
-pub mod input;
-#[cfg(target_os = "macos")]
-pub mod iokit;
-#[cfg(target_os = "macos")]
-pub mod metal;
-#[cfg(target_os = "macos")]
+/// Información y ajustes del proceso.
 pub mod process;
-#[cfg(not(target_os = "macos"))]
-#[path = "process_windows.rs"]
-pub mod process;
-#[cfg(target_os = "macos")]
-pub mod text;
-#[cfg(target_os = "macos")]
-pub mod vision;
-#[cfg(target_os = "macos")]
+/// Codificador de vídeo (Media Foundation: H.264/HEVC, software o hardware).
 pub mod vt;
-#[cfg(windows)]
-#[path = "vt_windows.rs"]
-pub mod vt;
-#[cfg(target_os = "macos")]
+/// Fuente web con WebView2 fuera de pantalla.
 pub mod web;
-#[cfg(windows)]
-#[path = "web_windows.rs"]
-pub mod web;
-
-#[cfg(target_os = "macos")]
-use std::cell::Cell;
-#[cfg(target_os = "macos")]
-use std::thread::LocalKey;
-
-/// Ejecuta código de Rust llamado desde el sistema (callbacks, delegados,
-/// bloques) dentro de un `autoreleasepool`. Un pánico no puede atravesar marcos
-/// de C/Objective-C: si ocurre, el hook ya lo ha registrado en disco y se
-/// devuelve el valor de reserva sin tumbar la emisión.
-#[cfg(target_os = "macos")]
-pub(crate) fn from_system_or<R>(default: R, f: impl FnOnce() -> R) -> R {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| objc2::rc::autoreleasepool(|_| f()))) {
-        Ok(value) => value,
-        Err(_) => default,
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn from_system(f: impl FnOnce()) {
-    from_system_or((), f);
-}
-
-/// Ejecuta un callback del sistema (con `from_system`) marcando el hilo en
-/// `depth` mientras dura. Quien suelte una sesión desde su propio callback lo
-/// sabe así y no espera a la cola en la que está (ver `outside_callback`).
-#[inline]
-#[cfg(target_os = "macos")]
-pub(crate) fn deliver(depth: &'static LocalKey<Cell<u32>>, f: impl FnOnce()) {
-    /// Desmarca el hilo también si `f` entra en pánico.
-    struct Guard(&'static LocalKey<Cell<u32>>);
-
-    impl Drop for Guard {
-        #[inline]
-        fn drop(&mut self) {
-            self.0.with(|n| n.set(n.get().saturating_sub(1)));
-        }
-    }
-
-    depth.with(|n| n.set(n.get() + 1));
-    let _guard = Guard(depth);
-    from_system(f);
-}
-
-/// Ejecuta `teardown` aquí o, si el hilo está dentro de un callback marcado en
-/// `depth`, en un hilo `name` aparte: esperar a la cola desde ella la bloquearía.
-#[cfg(target_os = "macos")]
-pub(crate) fn outside_callback(depth: &'static LocalKey<Cell<u32>>, name: &str, teardown: impl FnOnce() + Send + 'static) {
-    if depth.with(Cell::get) == 0 {
-        teardown();
-    } else {
-        process::spawn_detached(name, teardown);
-    }
-}

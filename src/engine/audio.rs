@@ -572,12 +572,7 @@ fn soft_clip(s: f32) -> f32 {
 
 // ---------- AAC ----------
 
-#[cfg(target_os = "macos")]
-pub use platform::aac::AacEncoder;
-
-/// En Windows el AAC sale del Media Foundation (`platform::aac`); la API es
-/// la misma que la de AudioToolbox en macOS.
-#[cfg(windows)]
+/// Encoder AAC de Media Foundation (`platform::aac`, Windows).
 pub use platform::aac::AacEncoder;
 
 /// Codificador AAC-LC a `rate` Hz para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.

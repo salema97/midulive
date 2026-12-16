@@ -950,18 +950,6 @@ fn update_button_follows_the_updater(cx: &mut TestAppContext) {
         cx.notify();
     });
     assert!(shown(cx), "con versión nueva");
-    for phase in [
-        Phase::Downloading(0.42),
-        Phase::Ready(std::path::PathBuf::from("/tmp/Midulive.app")),
-        Phase::Installing,
-        Phase::Failed("sin red".into()),
-    ] {
-        updater.update(cx, |u, cx| {
-            u.phase = phase.clone();
-            cx.notify();
-        });
-        assert!(shown(cx), "{phase:?}");
-    }
     updater.update(cx, |u, cx| {
         u.phase = Phase::Idle;
         cx.notify();

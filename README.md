@@ -5,12 +5,13 @@
 <h1 align="center">Midulive</h1>
 
 <p align="center">
-  <b>Go live everywhere at once. Native on macOS, light on your Mac.</b><br>
-  A native alternative to OBS, written in Rust.
+  <b>Go live everywhere at once. Native on Windows.</b><br>
+  A native alternative to OBS, written in Rust. (This fork targets Windows only;
+  the original macOS project is <a href="https://github.com/midudev/midulive">midudev/midulive</a>.)
 </p>
 
 <p align="center">
-  <a href="https://github.com/midudev/midulive/releases/latest"><b>Download for macOS</b></a>
+  <a href="https://github.com/salema97/midulive/releases/latest"><b>Download for Windows</b></a>
   &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
@@ -28,7 +29,7 @@
 - **Twitch and YouTube built in**: sign in and the stream key sets itself. Both chats in one panel, stream title and category without leaving the app, Twitch Enhanced Broadcasting.
 - **Sources**: screen, window, camera, mic, images, video, text, countdowns, web pages and on-screen chat.
 - **Camera background removal** without a green screen, on the Neural Engine.
-- **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
+- **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your PC loses power.
 - **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
 - **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Midulive on it, showing what's new since the version you had. Never in the middle of a stream.
 - In **English and Spanish**.
@@ -46,30 +47,28 @@ Midulive vs OBS Studio, streaming the same scene (4K screen, 4K camera, micropho
 
 <sub>Apple M4 Max. H.264 1080p30 at 6000 kbps CBR, hardware encoder, to a local RTMP server; average of 60 s. OBS Studio 33.0.3 with the OpenGL renderer; web overlay processes included.</sub>
 
-Video never touches the CPU: capture, compositing (Metal), preview and hardware encoding (VideoToolbox) share the same GPU buffers. When nothing on screen changes, nothing is redrawn. No Electron, no Chromium, no ffmpeg.
+Video stays on the GPU (wgpu/DX12 compositing, Media Foundation hardware encoding when available). No Electron, no Chromium, no ffmpeg.
 
 ## Install
 
-With [Homebrew](https://brew.sh):
+1. Download `Midulive-…-windows-setup.exe` from [Releases](https://github.com/salema97/midulive/releases/latest)
+   (or the portable zip from a source build) and run it.
+2. Open it, add your stream keys in **Settings → Stream** and hold **Start Streaming**.
 
-```sh
-brew install --cask midudev/tap/midulive
-```
-
-Or by hand:
-
-1. Download the latest `Midulive-…-macos-arm64.zip` from [Releases](https://github.com/midudev/midulive/releases/latest).
-2. Unzip it and move **Midulive** to Applications.
-3. Open it, add your stream keys in **Settings → Stream** (`⌘,`) and hold **Start Streaming**.
-
-Requires macOS 14 or later on Apple Silicon.
+Requires Windows 10/11 x64. The installer is currently unsigned, so
+SmartScreen may warn on first run. The WebView2 runtime (preinstalled on
+Windows 11) is required for web sources.
 
 ## Build from source
 
-```sh
-git clone https://github.com/midudev/midulive && cd midulive
+```powershell
+git clone https://github.com/salema97/midulive && cd midulive
 cargo run --release
 ```
+
+Requires the Rust MSVC toolchain and the Visual Studio Build Tools (C++
+workload + Windows SDK). From WSL/Linux you can cross-compile with Docker
+xwin — see [Development](docs/DEVELOPMENT.md).
 
 Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Development](docs/DEVELOPMENT.md#platform-credentials).
 
