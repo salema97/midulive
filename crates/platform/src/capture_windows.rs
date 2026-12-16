@@ -228,7 +228,7 @@ mod dxgi {
 /// a lo que el engine ya entiende (BGRA para vídeo, f32 entrelazado para
 /// audio). El hilo de lectura vive en el engine (`devices`).
 #[cfg(windows)]
-pub use mf::{DeviceCapture, MediaDeviceDesc, list_media_devices};
+pub use mf::{DeviceCapture, FileReader, MediaDeviceDesc, list_media_devices};
 
 #[cfg(windows)]
 mod mf {
@@ -316,6 +316,7 @@ mod mf {
         Rgb24,
     }
 
+    #[derive(Clone, Copy)]
     enum Kind {
         Video { width: u32, height: u32, format: VideoKind, stride: i64 },
         Audio { channels: usize, float: bool },
@@ -541,7 +542,7 @@ mod mf {
                     }
                 }
                 VideoKind::Nv12 => {
-                    let uv = &src[w * h..];
+                    let uv = &src[row * h..];
                     for x in 0..w {
                         if x >= s.len() {
                             break;
@@ -583,6 +584,134 @@ mod mf {
             clamp(1.164 * c + 2.018 * d),
         )
     }
+
+    /// Lector de fichero (MFCreateSourceReaderFromURL): decodifica con los
+    /// MFT/DXVA del sistema. Vídeo y audio se leen por streams; para ritmo
+    /// constante el engine abre dos lectores (uno por hilo).
+    pub struct FileReader {
+        reader: IMFSourceReader,
+        video: Option<Kind>,
+        audio: Option<Kind>,
+    }
+
+    // SAFETY: cada lector lo usa un solo hilo de lectura (el engine abre
+    // dos instancias del mismo fichero, una para vídeo y otra para audio).
+    unsafe impl Send for FileReader {}
+
+    impl FileReader {
+        pub fn open(path: &str) -> Result<Self, String> {
+            startup();
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: lector del sistema sobre la URL; los tipos nativos se
+            // enumeran y fijan igual que en la cámara.
+            unsafe {
+                let reader = MFCreateSourceReaderFromURL(windows::core::PCWSTR(wide.as_ptr()), None)
+                    .map_err(|e| err("MFCreateSourceReaderFromURL", e))?;
+                // El lector anuncia el tipo comprimido; se pide la salida
+                // decodificada (NV12 al tamaño nativo) como tipo corriente
+                // para que inserte el decodificador (MF/DXVA) por dentro.
+                let mut video = None;
+                if let Ok(native) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) {
+                    let size = native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                    let (w, h) = ((size >> 32) as u32, (size & 0xFFFF_FFFF) as u32);
+                    if w > 0 && h > 0 {
+                        let out_type = MFCreateMediaType().map_err(|e| err("MFCreateMediaType file out", e))?;
+                        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| err("out major", e))?;
+                        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| err("out subtype", e))?;
+                        out_type.SetUINT64(&MF_MT_FRAME_SIZE, size).map_err(|e| err("out size", e))?;
+                        match reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &out_type) {
+                            Ok(()) => {
+                                video = Some(Kind::Video { width: w, height: h, format: VideoKind::Nv12, stride: w as i64 });
+                            }
+                            Err(e) => eprintln!("[mf] file video NV12 output rejected: {e}"),
+                        }
+                    }
+                }
+                let mut audio = None;
+                'audio: for prefer_float in [true, false] {
+                    for idx in 0..64u32 {
+                        let Ok(ty) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, idx) else { break };
+                        let Ok(subtype) = ty.GetGUID(&MF_MT_SUBTYPE) else { continue };
+                        let is_float = subtype == MFAudioFormat_Float;
+                        if is_float == prefer_float && (is_float || subtype == MFAudioFormat_PCM) {
+                            let channels = ty.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(1) as usize;
+                            reader
+                                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &ty)
+                                .map_err(|e| err("SetCurrentMediaType file audio", e))?;
+                            audio = Some(Kind::Audio { channels: channels.max(1), float: is_float });
+                            break 'audio;
+                        }
+                    }
+                }
+                Ok(Self { reader, video, audio })
+            }
+        }
+
+        pub fn has_video(&self) -> bool {
+            self.video.is_some()
+        }
+
+        pub fn has_audio(&self) -> bool {
+            self.audio.is_some()
+        }
+
+        pub fn read_video(&mut self) -> Result<Option<PixelBuffer>, String> {
+            let Some(kind) = self.video else { return Err("file has no video stream".to_string()) };
+            let Kind::Video { width, height, format, stride } = kind else { unreachable!() };
+            let Some(sample) = read_stream_sample(&self.reader, true)? else { return Ok(None) };
+            let bytes = sample_bytes(&sample)?;
+            let mut pool = BufferPool::new(width, height, crate::cv::FORMAT_BGRA, ColorMatrix::Bt709)
+                .ok_or("cannot allocate BGRA frame")?;
+            let mut frame = pool.next_mut().ok_or("cannot allocate BGRA frame")?;
+            {
+                let mut lock = frame.lock().ok_or("BGRA frame without write lock")?;
+                let plane = lock.plane_mut(0).ok_or("BGRA frame without plane")?;
+                convert_video(&bytes, format, stride, width, height, plane.data, plane.stride);
+            }
+            Ok(Some(frame.into_shared()))
+        }
+
+        pub fn read_audio(&mut self) -> Result<Option<(Vec<f32>, usize)>, String> {
+            let Some(kind) = self.audio else { return Err("file has no audio stream".to_string()) };
+            let Kind::Audio { channels, float } = kind else { unreachable!() };
+            let Some(sample) = read_stream_sample(&self.reader, false)? else { return Ok(None) };
+            let bytes = sample_bytes(&sample)?;
+            if float {
+                let samples: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                Ok(Some((samples, channels)))
+            } else {
+                let samples: Vec<f32> = bytes
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                    .collect();
+                Ok(Some((samples, channels)))
+            }
+        }
+    }
+
+    fn read_stream_sample(reader: &IMFSourceReader, video: bool) -> Result<Option<IMFSample>, String> {
+        let stream = if video {
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32
+        } else {
+            MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32
+        };
+        // SAFETY: ReadSample bloqueante del SDK; los punteros de salida son
+        // de la pila y el sample, si sale, es nuestro.
+        unsafe {
+            let (mut index, mut timestamp, mut sample, mut flags) = (0u32, 0i64, None::<IMFSample>, 0u32);
+            match reader.ReadSample(stream, 0, Some(&mut index), Some(&mut flags), Some(&mut timestamp), Some(&mut sample)) {
+                Ok(()) => Ok(sample),
+                Err(e) => {
+                    if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                        Ok(None)
+                    } else {
+                        Err(err("ReadSample", e))
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 /// Captura de audio con WASAPI (solo Windows): micrófono (endpoint de

@@ -56,6 +56,9 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
 - T11: selección de encoder de hardware (NVIDIA) con sonda y fallback. Linked S1. Status: done.
   - La enumeración MF en esta máquina (RTX 5070) ofrece «NVIDIA HEVC Encoder MFT» en la clase HARDWARE y el software «HEVCVideoExtensionEncoder»/«H264 Encoder MFT» en la general. La selección prefiere hardware, registra el device manager DXGI en el transform (`MF_SA_DEVICE_MANAGER`, GUID definido localmente porque el crate windows 0.62 no lo expone) y valida el MFT codificando un frame de sonda: en esta máquina el NVIDIA devuelve E_FAIL catastrófico en `ProcessOutput` aun con device manager, así que la sonda recae al software automáticamente (log: «Encoder MF: HEVCVideoExtensionEncoder (software)») y la codificación sigue sin errores. `hardware()` del engine ahora refleja el encoder real elegido.
   - Decodificadores NVIDIA: no se usan MFTs decodificadores sueltos; la decodificación de ficheros irá por IMFSourceReader (que ya usa los MFT/DXVA del sistema) cuando se implemente la fuente de vídeo en Windows — hoy es stub sin frames.
+- T12: fuente de vídeo por IMFSourceReader (Windows). Linked S1. Status: done.
+  - `FileReader` en `platform::capture`: el lector anuncia solo el tipo comprimido; se fija como tipo corriente un NV12 al tamaño nativo y el lector inserta su decodificador (MF/DXVA, NVIDIA incluida). Dos lectores en el engine (vídeo y audio en hilos separados) con pacing por fps del lienzo y por duración de bloque de audio, reapertura en bucle según `VideoControl.looping` y parada al soltar el `VideoPlayer`.
+  - Verificado en Windows: `--selftest --video <mp4>` abre una sola vez en 3 s, la fuente reporta Ok y la grabación crece con el contenido; el audio del fichero entra al mezclador vía `VideoControl.audio`.
 
 ## Log
 
