@@ -834,6 +834,7 @@ mod wasapi {
         channels: usize,
         rate: u32,
         float: bool,
+        bits: u16,
     }
 
     // SAFETY: solo se usa desde el hilo de captura que lo abre (el engine).
@@ -868,11 +869,25 @@ mod wasapi {
                     .Activate::<IAudioClient>(windows::Win32::System::Com::CLSCTX_ALL, None)
                     .map_err(|e| format!("IAudioClient: {e}"))?;
                 let format = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
-                let (channels, rate, float) = (
-                    (*format).nChannels as usize,
-                    (*format).nSamplesPerSec,
-                    (*format).wFormatTag == 3, // WAVE_FORMAT_IEEE_FLOAT
-                );
+                // El formato de mezcla suele venir como WAVE_FORMAT_EXTENSIBLE
+                // (0xFFFE): el tag real (1=PCM, 3=float IEEE) está en el
+                // SubFormat GUID a partir del byte 24. Sin desenvolverlo, un
+                // endpoint float se lee como PCM16 y suena a estática.
+                let (channels, rate, float, bits) = {
+                    let tag = (*format).wFormatTag;
+                    let effective = if tag == 0xFFFE {
+                        let sub = (format as *const u8).add(24);
+                        u16::from_le_bytes([*sub, *sub.add(1)])
+                    } else {
+                        tag
+                    };
+                    (
+                        (*format).nChannels as usize,
+                        (*format).nSamplesPerSec,
+                        effective == 3,
+                        (*format).wBitsPerSample,
+                    )
+                };
                 let flags: u32 = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
                 // Con el formato de mezcla explícito: NULL devuelve E_POINTER en este SDK.
                 let initialized = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, format, None);
@@ -880,7 +895,7 @@ mod wasapi {
                 initialized.map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
                 let capture: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService capture: {e}"))?;
                 client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
-                Ok(Self { client, capture, channels: channels.max(1), rate, float })
+                Ok(Self { client, capture, channels: channels.max(1), rate, float, bits })
             }
         }
 
@@ -910,8 +925,24 @@ mod wasapi {
                 let count = frames as usize * self.channels;
                 let samples: Vec<f32> = if silent {
                     vec![0.0; count]
+                } else if self.float && self.bits == 64 {
+                    std::slice::from_raw_parts(data as *const f64, count)
+                        .iter()
+                        .map(|&s| s as f32)
+                        .collect()
                 } else if self.float {
                     std::slice::from_raw_parts(data as *const f32, count).to_vec()
+                } else if self.bits == 24 {
+                    std::slice::from_raw_parts(data, count * 3)
+                        .chunks_exact(3)
+                        .map(|c| {
+                            let mut v = c[0] as i32 | (c[1] as i32) << 8 | (c[2] as i32) << 16;
+                            if v & 0x80_0000 != 0 {
+                                v -= 0x100_0000;
+                            }
+                            v as f32 / 8_388_608.0
+                        })
+                        .collect()
                 } else {
                     std::slice::from_raw_parts(data as *const i16, count)
                         .iter()

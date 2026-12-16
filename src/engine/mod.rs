@@ -553,12 +553,12 @@ pub mod devices {
                                 let mut first = true;
                                 while !flag.load(Ordering::Relaxed) {
                                     match capture.read_block() {
-                                        Ok(Some((samples, channels, _rate))) => {
+                                        Ok(Some((samples, channels, rate))) => {
                                             if first {
                                                 log::info!("Audio del sistema WASAPI en marcha");
                                                 first = false;
                                             }
-                                            audio.push_interleaved(&samples, channels, None);
+                                            push_audio_block(&audio, &samples, channels, rate);
                                         }
                                         Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
                                         Err(e) => {
@@ -688,12 +688,12 @@ pub mod devices {
                             let mut first = true;
                             while !flag.load(Ordering::Relaxed) {
                                 match capture.read_block() {
-                                    Ok(Some((samples, channels, _rate))) => {
+                                    Ok(Some((samples, channels, rate))) => {
                                         if first {
                                             log::info!("Micrófono WASAPI en marcha");
                                             first = false;
                                         }
-                                        input.push_interleaved(&samples, channels, None);
+                                        push_audio_block(&input, &samples, channels, rate);
                                     }
                                     Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
                                     Err(e) => {
@@ -732,6 +732,22 @@ pub mod devices {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+
+    /// Empuja un bloque al mezclador: directo si el endpoint va a 48 kHz,
+    /// remuestreado si no (el mezclador trabaja siempre a 48 kHz).
+    #[cfg(windows)]
+    fn push_audio_block(input: &Arc<AudioInput>, samples: &[f32], channels: usize, rate: u32) {
+        if rate == 48_000 {
+            input.push_interleaved(samples, channels, None);
+        } else {
+            let frames = samples.len() / channels.max(1);
+            input.push_resampled(frames, rate, None, |i| {
+                let base = i * channels.max(1);
+                [samples.get(base).copied().unwrap_or(0.0), samples.get(base + 1).copied().unwrap_or(samples.get(base).copied().unwrap_or(0.0))]
+            });
         }
     }
 
