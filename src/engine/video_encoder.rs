@@ -1037,6 +1037,7 @@ fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
     config.push(0xF8); // bitDepthLumaMinus8 = 0
     config.push(0xF8); // bitDepthChromaMinus8 = 0
     config.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate = 0 (desconocido)
+    config.push(0xFF); // reserved + lengthSizeMinusOne = 3 (longitudes de 4 bytes)
     config.push(3); // numOfArrays: VPS, SPS, PPS
     for (kind, nal) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
         config.push(0x80 | kind);
