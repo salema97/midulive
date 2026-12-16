@@ -876,13 +876,271 @@ pub mod compositor {
     /// Recursos GPU: en Windows llegan con D3D11/wgpu (M5). `Clone` como el
     /// real (referencias compartidas a dispositivo y colas).
     #[derive(Clone)]
-    pub struct MetalResources;
+    /// Estado wgpu compartido (device/queue/pipeline) del compositor GPU.
+    /// En macOS no existe: allí manda Metal. Si no hay adaptador, `None` y
+    /// el compositor sigue en CPU.
+    pub struct GpuState {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        pipeline: wgpu::RenderPipeline,
+        bind_layout: wgpu::BindGroupLayout,
+        sampler: wgpu::Sampler,
+    }
+
+    const GPU_SHADER: &str = r#"
+struct Uniforms {
+    dest: vec4f,
+    region: vec4f,
+    canvas_opacity: vec4f,
+    shape_center_radius: vec4f,
+    shape_half_blur: vec4f,
+    border_rgb: vec4f,
+    tint: vec4f,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
+    var corner = vec2f(0.0, 0.0);
+    switch (vi) {
+        case 0u: { corner = vec2f(0.0, 0.0); }
+        case 1u: { corner = vec2f(1.0, 0.0); }
+        case 2u: { corner = vec2f(0.0, 1.0); }
+        case 3u: { corner = vec2f(1.0, 1.0); }
+        case 4u: { corner = vec2f(1.0, 0.0); }
+        default: { corner = vec2f(0.0, 1.0); }
+    }
+    let dest = u.dest.xy + corner * u.dest.zw;
+    let x = dest.x / u.canvas_opacity.x * 2.0 - 1.0;
+    let y = 1.0 - dest.y / u.canvas_opacity.y * 2.0;
+    var out: VsOut;
+    out.pos = vec4f(x, y, 0.0, 1.0);
+    out.uv = mix(u.region.xy, u.region.zw, corner);
+    return out;
+}
+
+fn sdf(px: vec2f) -> f32 {
+    let center = u.shape_center_radius.xy;
+    let half = u.shape_half_blur.xy;
+    let r = min(u.shape_center_radius.z, min(half.x, half.y));
+    let q = abs(px - center) - (half - vec2f(r));
+    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs(@location(0) uv: vec2f, @builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let opacity = u.canvas_opacity.z;
+    let mode = u.canvas_opacity.w;
+    let sd = sdf(pos.xy);
+    if (mode > 0.5 && mode < 1.5) {
+        let a = clamp(-sd / max(u.shape_half_blur.z, 1.0), 0.0, 1.0) * 0.45 * opacity;
+        return vec4f(0.0, 0.0, 0.0, a);
+    }
+    var texel = vec4f(1.0);
+    if (u.shape_half_blur.w > 0.5) {
+        texel = textureSample(tex, samp, uv);
+    }
+    var col = texel * u.tint;
+    var a = col.a * opacity;
+    if (mode > 1.5) {
+        a *= clamp(0.5 - sd, 0.0, 1.0);
+    }
+    col = vec4f(col.rgb, a);
+    let border_w = u.shape_center_radius.w;
+    if (border_w > 0.0 && sd < 0.0) {
+        let t = clamp(1.0 + sd / border_w, 0.0, 1.0) * opacity;
+        col = vec4f(mix(col.rgb, u.border_rgb.rgb, t), max(col.a, t));
+    }
+    return col;
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GpuUniforms {
+        dest: [f32; 4],
+        region: [f32; 4],
+        canvas_opacity: [f32; 4],
+        shape_center_radius: [f32; 4],
+        shape_half_blur: [f32; 4],
+        border_rgb: [f32; 4],
+        tint: [f32; 4],
+    }
+
+    fn gpu_block_on<F: std::future::Future>(fut: F) -> F::Output {
+        struct Noop;
+        impl std::task::Wake for Noop {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        let waker = std::task::Waker::from(std::sync::Arc::new(Noop));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut fut = Box::pin(fut);
+        loop {
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(value) => return value,
+                std::task::Poll::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        }
+    }
+
+    impl GpuState {
+        fn new() -> Option<Self> {
+            let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            instance_desc.backends = wgpu::Backends::PRIMARY;
+            let instance = wgpu::Instance::new(instance_desc);
+            let adapter = gpu_block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .ok()?;
+            let info = adapter.get_info();
+            log::info!("Compositor GPU: adaptador {}", info.name);
+            let (device, queue) = gpu_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("midulive-compositor"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                ..Default::default()
+            }))
+            .ok()?;
+            // Sin esto, un error de validación tumba el hilo del compositor;
+            // mejor registrarlo y caer a CPU en el siguiente frame.
+            device.on_uncaptured_error(Arc::new(|error| {
+                log::warn!("wgpu: {error}");
+            }));
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("midulive-compositor"),
+                source: wgpu::ShaderSource::Wgsl(GPU_SHADER.into()),
+            });
+            let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("midulive-compositor-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("midulive-compositor-pipeline-layout"),
+                bind_group_layouts: &[Some(&bind_layout)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("midulive-compositor-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("midulive-compositor-sampler"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            Some(Self { device, queue, pipeline, bind_layout, sampler })
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct MetalResources {
+        gpu: Option<Arc<GpuState>>,
+    }
 
     impl MetalResources {
         pub fn prepare() -> Option<Self> {
-            Some(Self)
+            // wgpu (DX12) en Windows; None deja el compositor en CPU.
+            Some(Self { gpu: GpuState::new().map(Arc::new) })
         }
     }
+
+    /// Convierte un frame (BGRA o NV12) a RGBA8 compacto para subirlo a GPU.
+    fn frame_to_rgba(frame: &PixelBuffer) -> Option<(Vec<u8>, u32, u32)> {
+        let (w, h) = (frame.width(), frame.height());
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let lock = frame.lock_read()?;
+        let mut rgba = vec![0u8; w * h * 4];
+        if frame.is_planar() {
+            let y_plane = lock.plane(0)?;
+            let uv_plane = lock.plane(1)?;
+            let bt709 = !frame.is_bt601();
+            for y in 0..h {
+                for x in 0..w {
+                    let lum = y_plane.data[y * y_plane.stride + x] as f32 - 16.0;
+                    let u = uv_plane.data[(y / 2) * uv_plane.stride + (x & !1)] as f32 - 128.0;
+                    let v = uv_plane.data[(y / 2) * uv_plane.stride + (x & !1) + 1] as f32 - 128.0;
+                    let (r, g, b) = if bt709 {
+                        (1.164 * lum + 1.793 * v, 1.164 * lum - 0.533 * v - 0.213 * u, 1.164 * lum + 2.115 * u)
+                    } else {
+                        (1.164 * lum + 1.596 * v, 1.164 * lum - 0.813 * v - 0.391 * u, 1.164 * lum + 2.018 * u)
+                    };
+                    let i = (y * w + x) * 4;
+                    rgba[i] = r.round().clamp(0.0, 255.0) as u8;
+                    rgba[i + 1] = g.round().clamp(0.0, 255.0) as u8;
+                    rgba[i + 2] = b.round().clamp(0.0, 255.0) as u8;
+                    rgba[i + 3] = 255;
+                }
+            }
+        } else {
+            let plane = lock.plane(0)?;
+            for y in 0..h {
+                let s = y * plane.stride;
+                for x in 0..w {
+                    let si = s + x * 4;
+                    let di = (y * w + x) * 4;
+                    rgba[di] = plane.data[si + 2];
+                    rgba[di + 1] = plane.data[si + 1];
+                    rgba[di + 2] = plane.data[si];
+                    rgba[di + 3] = plane.data[si + 3];
+                }
+            }
+        }
+        Some((rgba, w as u32, h as u32))
+    }
+
 
     pub struct Compositor {
         /// Tamaño nativo de cada fuente (según el último frame o recurso cargado).
@@ -892,6 +1150,9 @@ pub mod compositor {
         sizes_changed: bool,
         canvas: (u32, u32),
         images: HashMap<String, PixelBuffer>,
+        gpu: Option<Arc<GpuState>>,
+        gpu_failed: std::cell::Cell<bool>,
+        gpu_textures: std::cell::RefCell<HashMap<(u32, u32), wgpu::Texture>>,
         chat: Option<Arc<ChatHighlight>>,
         feed_messages: Arc<Vec<crate::config::ChatMessage>>,
         feed_live: bool,
@@ -911,8 +1172,8 @@ pub mod compositor {
     }
 
     impl Compositor {
-        pub fn new(_metal: MetalResources) -> Self {
-            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false, canvas: (0, 0), images: HashMap::new(), chat: None, feed_messages: Arc::new(Vec::new()), feed_live: false, alert: None }
+        pub fn new(metal: MetalResources) -> Self {
+            Self { native_sizes: HashMap::new(), chat_rect: None, sizes_changed: false, canvas: (0, 0), images: HashMap::new(), chat: None, feed_messages: Arc::new(Vec::new()), feed_live: false, alert: None, gpu: metal.gpu.clone(), gpu_failed: std::cell::Cell::new(false), gpu_textures: std::cell::RefCell::new(HashMap::new()) }
         }
 
         pub fn renderer(&self) -> super::gpu::Renderer {
@@ -1439,6 +1700,240 @@ pub mod compositor {
         }
 
         fn render_canvas(&self, target: Target, layers: &[Layer]) -> Option<PixelBuffer> {
+            if let Some(gpu) = &self.gpu
+                && !self.gpu_failed.get()
+            {
+                match self.gpu_render(gpu, target, layers) {
+                    Some(frame) => return Some(frame),
+                    None => {
+                        self.gpu_failed.set(true);
+                        log::warn!("Compositor GPU no disponible; se sigue en CPU");
+                    }
+                }
+            }
+            self.render_canvas_cpu(target, layers)
+        }
+
+        /// Camino GPU del render: cada capa es un quad texturizado (o un
+        /// rectángulo de color) sobre la textura del lienzo, leída de vuelta
+        /// a NV12 para el encoder. La máscara de persona sigue en CPU.
+        fn gpu_render(&self, gpu: &GpuState, target: Target, layers: &[Layer]) -> Option<PixelBuffer> {
+            if layers.iter().any(|l| l.person.is_some() && !l.shadow) {
+                return None; // fallback CPU para este frame (máscara)
+            }
+            let (w, h) = self.target_size(target);
+            let canvas = {
+                let mut cache = self.gpu_textures.borrow_mut();
+                cache
+                    .entry((w, h))
+                    .or_insert_with(|| {
+                        gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("midulive-canvas"),
+                            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                        })
+                    })
+                    .clone()
+            };
+            let view = canvas.create_view(&wgpu::TextureViewDescriptor::default());
+            let dummy = Self::gpu_upload_rgba(gpu, &[255, 255, 255, 255], 1, 1);
+            let slots = layers.len().max(1);
+            let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("midulive-uniforms"),
+                size: (slots * 256) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("midulive-frame") });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("midulive-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&gpu.pipeline);
+                for (index, layer) in layers.iter().enumerate() {
+                    let (uniforms, texture) = self.gpu_layer(gpu, layer, target, w, h, &dummy)?;
+                    let offset = (index * 256) as u64;
+                    let mut bytes = Vec::with_capacity(std::mem::size_of::<GpuUniforms>());
+                    for value in uniforms.dest.iter().chain(&uniforms.region).chain(&uniforms.canvas_opacity).chain(&uniforms.shape_center_radius).chain(&uniforms.shape_half_blur).chain(&uniforms.border_rgb).chain(&uniforms.tint) {
+                        bytes.extend_from_slice(&value.to_ne_bytes());
+                    }
+                    gpu.queue.write_buffer(&uniform_buf, offset, &bytes);
+                    let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("midulive-layer"),
+                        layout: &gpu.bind_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform_buf, offset: 0, size: Some(std::num::NonZeroU64::new(std::mem::size_of::<GpuUniforms>() as u64).unwrap()) }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&texture.create_view(&wgpu::TextureViewDescriptor::default())),
+                            },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&gpu.sampler) },
+                        ],
+                    });
+                    pass.set_bind_group(0, &bind, &[offset as u32]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+            // Readback a CPU (pitch alineado a 256) y conversión a NV12.
+            let pitch = ((w * 4 + 255) / 256 * 256) as usize;
+            let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("midulive-readback"),
+                size: (pitch * h as usize) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &canvas, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch as u32), rows_per_image: Some(h) },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit(Some(encoder.finish()));
+            let slice = staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                _ => return None,
+            }
+            let mut bgra = vec![0u8; w as usize * h as usize * 4];
+            {
+                let data = slice.get_mapped_range().ok()?;
+                for y in 0..h as usize {
+                    let s = y * pitch;
+                    let d = y * w as usize * 4;
+                    bgra[d..d + w as usize * 4].copy_from_slice(&data[s..s + w as usize * 4]);
+                }
+            }
+            staging.unmap();
+            // La textura guarda RGBA; el conversor a NV12 espera BGRA.
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Self::to_nv12(&bgra, w, h)
+        }
+
+        fn gpu_upload_rgba(gpu: &GpuState, rgba: &[u8], w: u32, h: u32) -> wgpu::Texture {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("midulive-layer-texture"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            texture
+        }
+
+        /// Uniforms + textura de una capa para el pipeline GPU.
+        fn gpu_layer(
+            &self,
+            gpu: &GpuState,
+            layer: &Layer,
+            _target: Target,
+            canvas_w: u32,
+            canvas_h: u32,
+            dummy: &wgpu::Texture,
+        ) -> Option<(GpuUniforms, wgpu::Texture)> {
+            let shape = layer.shape.clone();
+            let ((cx, cy), (hw, hh), radius, border_w, border_rgb, blur) = match &shape {
+                Some(s) => ((s.cx, s.cy), (s.hw, s.hh), s.radius.min(s.hw.min(s.hh)), s.border_width, s.border_rgb, s.blur),
+                None => ((layer.x + layer.w / 2.0, layer.y + layer.h / 2.0), (layer.w / 2.0, layer.h / 2.0), 0.0, 0.0, 0, 0.0),
+            };
+            let mode = if layer.shadow {
+                1.0
+            } else if shape.is_some() {
+                2.0
+            } else {
+                0.0
+            };
+            let mut uniforms = GpuUniforms {
+                dest: [layer.x, layer.y, layer.w, layer.h],
+                region: layer.region,
+                canvas_opacity: [canvas_w as f32, canvas_h as f32, layer.opacity, mode],
+                shape_center_radius: [cx, cy, radius, border_w],
+                shape_half_blur: [hw, hh, blur, 0.0],
+                border_rgb: [
+                    ((border_rgb >> 16) & 0xFF) as f32 / 255.0,
+                    ((border_rgb >> 8) & 0xFF) as f32 / 255.0,
+                    (border_rgb & 0xFF) as f32 / 255.0,
+                    0.0,
+                ],
+                tint: [1.0, 1.0, 1.0, 1.0],
+            };
+            let texture = match &layer.content {
+                CpuContent::Color(rgb) => {
+                    uniforms.tint = [
+                        ((rgb >> 16) & 0xFF) as f32 / 255.0,
+                        ((rgb >> 8) & 0xFF) as f32 / 255.0,
+                        (rgb & 0xFF) as f32 / 255.0,
+                        1.0,
+                    ];
+                    dummy.clone()
+                }
+                CpuContent::Frame(frame) => {
+                    let (rgba, tw, th) = frame_to_rgba(frame)?;
+                    Self::gpu_upload_rgba(gpu, &rgba, tw, th)
+                }
+                CpuContent::Text { .. } | CpuContent::Card { .. } => {
+                    // El texto se rasteriza en CPU (como hasta ahora) y el
+                    // resultado se sube como textura de la capa.
+                    let (lw, lh) = ((layer.w.round() as u32).max(1), (layer.h.round() as u32).max(1));
+                    let mut shifted = layer.clone();
+                    shifted.x = 0.0;
+                    shifted.y = 0.0;
+                    if let Some(s) = &mut shifted.shape {
+                        s.cx -= layer.x;
+                        s.cy -= layer.y;
+                    }
+                    let mut bgra = vec![0u8; lw as usize * lh as usize * 4];
+                    Self::draw_layer(&mut bgra, lw as usize, lh as usize, &shifted, 1.0);
+                    uniforms.region = [0.0, 0.0, 1.0, 1.0];
+                    let mut rgba = bgra;
+                    for px in rgba.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                    Self::gpu_upload_rgba(gpu, &rgba, lw, lh)
+                }
+            };
+            if !matches!(layer.content, CpuContent::Color(_)) {
+                uniforms.shape_half_blur[3] = 1.0;
+            }
+            Some((uniforms, texture))
+        }
+
+        fn render_canvas_cpu(&self, target: Target, layers: &[Layer]) -> Option<PixelBuffer> {
             let (bgra, w, h) = self.draw_layers(target, layers, None, 1.0)?;
             Self::to_nv12(&bgra, w, h)
         }

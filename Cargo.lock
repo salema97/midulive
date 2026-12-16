@@ -3986,6 +3986,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "webpki-roots",
+ "wgpu",
 ]
 
 [[package]]
