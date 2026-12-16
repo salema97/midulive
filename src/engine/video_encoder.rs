@@ -739,6 +739,11 @@ impl VideoEncoder {
     ) -> Result<Self> {
         let encoder = platform::vt::MfEncoder::new(cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.max(100), cfg.keyframe_sec, cfg.kind.is_hevc())
             .map_err(|e| anyhow::anyhow!(e))?;
+        log::info!(
+            "Encoder MF: {} ({})",
+            encoder.name(),
+            if encoder.is_hardware() { "hardware" } else { "software" }
+        );
         Ok(Self {
             cfg: cfg.clone(),
             encoder: parking_lot::Mutex::new(encoder),
@@ -765,7 +770,7 @@ impl VideoEncoder {
 
     pub fn hardware(&self) -> Option<bool> {
         #[cfg(windows)]
-        return Some(true);
+        return Some(self.encoder.lock().is_hardware());
         #[cfg(not(windows))]
         None
     }

@@ -9,10 +9,15 @@
 
 use crate::cv::PixelBuffer;
 use std::sync::Once;
+use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{GUID, Interface};
 
 type Res<T> = Result<T, String>;
+
+/// `MF_SA_DEVICE_MANAGER` de mfapi.h (el crate windows 0.62 no lo expone):
+/// clave del DXGI device manager en los atributos del transform.
+const MF_SA_DEVICE_MANAGER: GUID = GUID::from_u128(0xE81389EE_CD95_4A5B_A567_ABAC833D3D3D);
 
 fn err(code: windows::core::Error) -> String {
     format!("Media Foundation: {code}")
@@ -66,6 +71,10 @@ pub struct MfEncoder {
     codecapi: Option<ICodecAPI>,
     width: u32,
     height: u32,
+    name: String,
+    hardware: bool,
+    _device: Option<ID3D11Device>,
+    _manager: Option<IMFDXGIDeviceManager>,
 }
 
 // SAFETY: el MFT se usa solo desde el hilo que llama a `encode` (el engine lo
@@ -74,33 +83,92 @@ pub struct MfEncoder {
 unsafe impl Send for MfEncoder {}
 
 impl MfEncoder {
+    /// Nombre del MFT elegido («NVIDIA HEVC Encoder MFT», «H264 Encoder MFT»…).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Si el encoder elegido es de hardware (NVENC/QuickSync vía MF).
+    pub fn is_hardware(&self) -> bool {
+        self.hardware
+    }
+
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, keyframe_sec: u32, hevc: bool) -> Res<Self> {
+        let mut encoder = Self::crear(width, height, fps, bitrate_kbps, keyframe_sec, hevc, true)?;
+        if encoder.hardware && encoder.probe().is_err() {
+            // El MFT de hardware no acepta este flujo en esta máquina
+            // (ProcessOutput catastrófico): se recrea con el de software.
+            encoder = Self::crear(width, height, fps, bitrate_kbps, keyframe_sec, hevc, false)?;
+        }
+        Ok(encoder)
+    }
+
+    /// Codifica un frame negro del tamaño configurado y descarta la salida:
+    /// sirve para validar el MFT de hardware elegido antes de usarlo.
+    fn probe(&mut self) -> Res<()> {
+        let pool = crate::cv::BufferPool::new(self.width, self.height, crate::cv::FORMAT_NV12_VIDEO, crate::cv::ColorMatrix::Bt709)
+            .ok_or("probe pool")?;
+        let mut frame = pool.next_mut().ok_or("probe frame")?;
+        {
+            let mut lock = frame.lock().ok_or("probe lock")?;
+            if let Some(y) = lock.plane_mut(0) {
+                for px in y.data.iter_mut().take(y.width * y.height) {
+                    *px = 16;
+                }
+            }
+            if let Some(uv) = lock.plane_mut(1) {
+                for px in uv.data.iter_mut().take(uv.width * uv.height * 2) {
+                    *px = 128;
+                }
+            }
+        }
+        let frame = frame.into_shared();
+        self.encode(&frame, 0, 33, true, &mut |_, _| {})
+    }
+
+    fn crear(width: u32, height: u32, fps: u32, bitrate_kbps: u32, keyframe_sec: u32, hevc: bool, prefer_hardware: bool) -> Res<Self> {
         let output_subtype = if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
         startup();
         // SAFETY: creación del MFT del encoder H.264 del sistema y desbloqueo
         // asíncrono (sin MF_TRANSFORM_ASYNC_UNLOCK no acepta ProcessInput).
-        let (transform, codecapi) = unsafe {
+        let (transform, codecapi, name, hardware, _device, _manager) = unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             // Activación vía MFEnumEx (como los ejemplos oficiales): devuelve
             // un transform inicializado por la propia MF, no un CoCreate a secas.
             let input_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
             let output_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: output_subtype };
-            let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count: u32 = 0;
-            MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG(0),
-                Some(&input_info),
-                Some(&output_info),
-                &mut activates,
-                &mut count,
-            )
-            .map_err(|e| format!("MFTEnumEx video encoder: {e}"))?;
-            if activates.is_null() || count == 0 {
-                return Err("MFTEnumEx: no video encoder MFT found for the requested codec".to_string());
-            }
-            let activate = unsafe { (*activates).clone() }.ok_or("MFTEnumEx: null IMFActivate")?;
-            windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const core::ffi::c_void));
+            // Preferencia: primero hardware (NVENC/QuickSync vía MF), y si no
+            // hay, el software del sistema. Ambos sirven las mismas muestras.
+            let enum_first = |flags: MFT_ENUM_FLAG| -> Option<IMFActivate> {
+                let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
+                let mut n: u32 = 0;
+                if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input_info), Some(&output_info), &mut acts, &mut n).is_err()
+                    || acts.is_null()
+                    || n == 0
+                {
+                    return None;
+                }
+                let first = (*acts).clone();
+                windows::Win32::System::Com::CoTaskMemFree(Some(acts as *const core::ffi::c_void));
+                first
+            };
+            let hw = if prefer_hardware { enum_first(MFT_ENUM_FLAG_HARDWARE) } else { None };
+            let (activate, hardware) = match hw {
+                Some(act) => (act, true),
+                None => match enum_first(MFT_ENUM_FLAG(0)) {
+                    Some(act) => (act, false),
+                    None => return Err("MFTEnumEx: no video encoder MFT found for the requested codec".to_string()),
+                },
+            };
+            let name = {
+                let mut name = String::new();
+                if let Ok(len) = activate.GetStringLength(&MFT_FRIENDLY_NAME_Attribute) {
+                    let mut buf = vec![0u16; len as usize + 1];
+                    let _ = activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, None);
+                    name = String::from_utf16_lossy(&buf).trim_matches('\0').to_string();
+                }
+                name
+            };
             let _ = activate.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             let transform: IMFTransform = activate.ActivateObject().map_err(|e| format!("ActivateObject H264 encoder: {e}"))?;
             // El desbloqueo asíncrono va en los atributos del transform
@@ -108,8 +176,43 @@ impl MfEncoder {
             if let Ok(attrs) = transform.GetAttributes() {
                 let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
             }
+            // Los MFT de hardware (NVENC vía MF) exigen el DXGI device
+            // manager en los atributos del transform, referenciado a un
+            // dispositivo D3D11 real; sin él ProcessInput falla catastrófico.
+            let (device_keep, manager_keep) = if hardware {
+                let mut dev: Option<ID3D11Device> = None;
+                let mut ctx: Option<ID3D11DeviceContext> = None;
+                let mut feature = windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL::default();
+                D3D11CreateDevice(
+                    None,
+                    windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+                    windows::Win32::Foundation::HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[
+                        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_1,
+                        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+                    ]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    Some(&mut feature),
+                    Some(&mut ctx),
+                )
+                .map_err(|e| format!("hardware D3D11CreateDevice: {e}"))?;
+                let dev = dev.ok_or("hardware D3D11CreateDevice returned no device")?;
+                let mut mgr: Option<IMFDXGIDeviceManager> = None;
+                let mut reset_token: u32 = 0;
+                MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr).map_err(|e| format!("MFCreateDXGIDeviceManager: {e}"))?;
+                let mgr = mgr.ok_or("MFCreateDXGIDeviceManager returned null")?;
+                mgr.ResetDevice(&dev, reset_token).map_err(|e| format!("DXGI device manager ResetDevice: {e}"))?;
+                if let Ok(attrs) = transform.GetAttributes() {
+                    attrs.SetUnknown(&MF_SA_DEVICE_MANAGER, &mgr).map_err(|e| format!("set MF_SA_DEVICE_MANAGER: {e}"))?;
+                }
+                (Some(dev), Some(mgr))
+            } else {
+                (None, None)
+            };
             let codecapi: Option<ICodecAPI> = transform.cast().ok();
-            (transform, codecapi)
+            (transform, codecapi, name, hardware, device_keep, manager_keep)
         };
         if let Some(api) = &codecapi {
             // CBR + baja latencia (sin B-frames en reorden: PTS==DTS en la
@@ -146,7 +249,7 @@ impl MfEncoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(|e| format!("NOTIFY_BEGIN_STREAMING: {e}"))?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(|e| format!("NOTIFY_START_OF_STREAM: {e}"))?;
         }
-        Ok(Self { transform, codecapi, width, height })
+        Ok(Self { transform, codecapi, width, height, name, hardware, _device, _manager })
     }
 
     /// Codifica un frame NV12. `sink(annexb, pts_ms)` recibe cada muestra lista.
@@ -190,9 +293,9 @@ impl MfEncoder {
         // SAFETY: buffer y muestra del SDK; Lock garantiza `total` bytes
         // escribibles y se copia plano a plano respetando el stride de origen.
         unsafe {
-            let buffer = MFCreateMemoryBuffer(total as u32).map_err(err)?;
+            let buffer = MFCreateMemoryBuffer(total as u32).map_err(|e| format!("make_sample MFCreateMemoryBuffer: {e}"))?;
             let (mut ptr, mut max_len, mut cur_len) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
-            buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len)).map_err(err)?;
+            buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len)).map_err(|e| format!("make_sample Lock: {e}"))?;
             let dst = std::slice::from_raw_parts_mut(ptr, total);
             let lock = frame.lock_read().ok_or("frame without read lock")?;
             let (sw, sh) = (frame.width(), frame.height());
@@ -229,12 +332,12 @@ impl MfEncoder {
                     }
                 }
             }
-            buffer.Unlock().map_err(err)?;
-            buffer.SetCurrentLength(total as u32).map_err(err)?;
-            let sample = MFCreateSample().map_err(err)?;
-            sample.AddBuffer(&buffer).map_err(err)?;
-            sample.SetSampleTime(pts_ms.saturating_mul(10_000)).map_err(err)?;
-            sample.SetSampleDuration(duration_ms.max(1).saturating_mul(10_000)).map_err(err)?;
+            buffer.Unlock().map_err(|e| format!("make_sample Unlock: {e}"))?;
+            buffer.SetCurrentLength(total as u32).map_err(|e| format!("make_sample SetCurrentLength: {e}"))?;
+            let sample = MFCreateSample().map_err(|e| format!("make_sample MFCreateSample: {e}"))?;
+            sample.AddBuffer(&buffer).map_err(|e| format!("make_sample AddBuffer: {e}"))?;
+            sample.SetSampleTime(pts_ms.saturating_mul(10_000)).map_err(|e| format!("make_sample SetSampleTime: {e}"))?;
+            sample.SetSampleDuration(duration_ms.max(1).saturating_mul(10_000)).map_err(|e| format!("make_sample SetSampleDuration: {e}"))?;
             Ok(sample)
         }
     }
@@ -244,8 +347,8 @@ impl MfEncoder {
         // devolver MF_E_TRANSFORM_NEED_MORE_INPUT cuando ya no hay salida.
         unsafe {
             loop {
-                let sample = MFCreateSample().map_err(err)?;
-                sample.AddBuffer(&MFCreateMemoryBuffer((self.width * self.height).saturating_mul(2)).map_err(err)?).map_err(err)?;
+                let sample = MFCreateSample().map_err(|e| format!("make_sample MFCreateSample: {e}"))?;
+                sample.AddBuffer(&MFCreateMemoryBuffer((self.width * self.height).saturating_mul(2)).map_err(|e| format!("drain buffer: {e}"))?).map_err(|e| format!("drain AddBuffer: {e}"))?;
                 let mut out = MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
                     pSample: std::mem::ManuallyDrop::new(Some(sample)),
@@ -263,7 +366,7 @@ impl MfEncoder {
                         if e.code().0 as u32 == 0xC00D_6B5A || e.code().0 as u32 == 0xC00D_6B7A || e.code().0 as u32 == 0xC00D_6D72 || e.code().0 as u32 == 0x802A_0005 {
                             return Ok(());
                         }
-                        return Err(err(e));
+                        return Err(format!("ProcessOutput: {e}"));
                     }
                 }
                 let Some(done) = std::mem::ManuallyDrop::take(&mut outs[0].pSample) else { return Ok(()) };
