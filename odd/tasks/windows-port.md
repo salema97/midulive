@@ -99,3 +99,7 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
   - Sin ramas `cfg(macos)`/`cfg(unix)` en `src/` (solo `cfg(test)`); sin dependencias objc2/dispatch2/rustix en el grafo; `build.rs` solo incrusta credenciales.
   - Docs/CI: `DEVELOPMENT.md` reescrito para Windows, README actualizado al fork Windows, y el workflow de CI compila la app (sin paso de diagnóstico tolerado).
   - Verificado: `cargo xwin check/build` limpio y suite completa en Windows 249 passed, 1 failed (priming AAC 44,1 kHz ya documentado), 7 ignored.
+- T19: audio WASAPI sobre la crate `wasapi` (sustituye al cliente WASAPI a mano). Status: done.
+  - `platform::capture::WasapiCapture` usa la crate `wasapi` 0.28: pide float 48 kHz estéreo con autoconversión del motor (el endpoint entrega ya convertido; sin parseo de formatos propio, que era la fuente de la estática) y lee con `read_from_device_to_deque`. Loopback = dispositivo Render inicializado como Capture (la crate pone el flag).
+  - Verificado en Windows: micrófono con niveles reales (0,01 en silencio, ~0,06 con voz) y loopback capturando un beep del sistema (sistema 0→0,354).
+  - Auditoría de librerías: ya eran crates Rust wgpu (GPU), webview2-com (web), ab_glyph (texto), image (PNG/JPEG) y el crate `windows` (bindings oficiales para DXGI/MF/WinRT, sobre el que va el resto a mano: duplicación DXGI, Graphics Capture, MFTs de encoder/decoder — son APIs sin wrapper seguro en Rust más allá de los bindings).

@@ -833,20 +833,20 @@ pub use wasapi::WasapiCapture;
 
 #[cfg(windows)]
 mod wasapi {
-    use windows::Win32::Media::Audio::*;
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::core::Interface;
+    use std::collections::VecDeque;
+    use wasapi::{AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
+    /// Captura WASAPI (micrófono o loopback del sistema) sobre la crate
+    /// `wasapi`: se pide siempre float 48 kHz estéreo con autoconversión
+    /// del motor de audio, así no hay parseo de formatos del endpoint
+    /// (el extensible era la fuente de la estática anterior).
     pub struct WasapiCapture {
-        client: IAudioClient,
-        capture: IAudioCaptureClient,
-        channels: usize,
-        rate: u32,
-        float: bool,
-        bits: u16,
+        client: AudioClient,
+        capture: AudioCaptureClient,
+        queue: VecDeque<u8>,
     }
 
-    // SAFETY: solo se usa desde el hilo de captura que lo abre (el engine).
+    // SAFETY: el cliente se crea, se lee y se suelta en un solo hilo de captura.
     unsafe impl Send for WasapiCapture {}
 
     impl WasapiCapture {
@@ -859,111 +859,64 @@ mod wasapi {
         }
 
         fn open(loopback: bool) -> Result<Self, String> {
-            // SAFETY: enumeración COM del endpoint por defecto del sistema y
-            // arranque del cliente en modo compartido; el buffer se lee con
-            // GetBuffer/ReleaseBuffer emparejados en `read_block`.
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
+            let _ = initialize_mta();
+            let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
+            let device = enumerator
+                .get_default_device(if loopback { Direction::Render } else { Direction::Capture })
+                .map_err(|e| e.to_string())?;
+            let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+            let (default_period, _) = client.get_device_period().map_err(|e| e.to_string())?;
+            let format = WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None);
+            client
+                .initialize_client(
+                    &format,
+                    Direction::Capture,
+                    StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: default_period },
                     None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-                let enumerator: IMMDeviceEnumerator =
-                    windows::Win32::System::Com::CoCreateInstance(&MMDeviceEnumerator, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER)
-                        .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
-                let role = if loopback { eRender } else { eCapture };
-                let device = enumerator
-                    .GetDefaultAudioEndpoint(role, eConsole)
-                    .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
-                let client: IAudioClient = device
-                    .Activate::<IAudioClient>(windows::Win32::System::Com::CLSCTX_ALL, None)
-                    .map_err(|e| format!("IAudioClient: {e}"))?;
-                let format = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
-                // El formato de mezcla suele venir como WAVE_FORMAT_EXTENSIBLE
-                // (0xFFFE): el tag real (1=PCM, 3=float IEEE) está en el
-                // SubFormat GUID a partir del byte 24. Sin desenvolverlo, un
-                // endpoint float se lee como PCM16 y suena a estática.
-                let (channels, rate, float, bits) = {
-                    let tag = (*format).wFormatTag;
-                    let effective = if tag == 0xFFFE {
-                        let sub = (format as *const u8).add(24);
-                        u16::from_le_bytes([*sub, *sub.add(1)])
-                    } else {
-                        tag
-                    };
-                    (
-                        (*format).nChannels as usize,
-                        (*format).nSamplesPerSec,
-                        effective == 3,
-                        (*format).wBitsPerSample,
-                    )
-                };
-                let flags: u32 = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
-                // Con el formato de mezcla explícito: NULL devuelve E_POINTER en este SDK.
-                let initialized = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 10_000_000, 0, format, None);
-                CoTaskMemFree(Some(format as *const core::ffi::c_void));
-                initialized.map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
-                let capture: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService capture: {e}"))?;
-                client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
-                Ok(Self { client, capture, channels: channels.max(1), rate, float, bits })
-            }
+                )
+                .map_err(|e| e.to_string())?;
+            let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
+            client.start_stream().map_err(|e| e.to_string())?;
+            Ok(Self { client, capture, queue: VecDeque::new() })
         }
 
         pub fn channels(&self) -> usize {
-            self.channels
-        }
-        pub fn rate(&self) -> u32 {
-            self.rate
+            2
         }
 
-        /// Bloque siguiente de audio ya convertido a f32 entrelazado.
+        pub fn rate(&self) -> u32 {
+            48_000
+        }
+
+        /// Bloque siguiente (hasta 1024 frames float estéreo ya a 48 kHz).
         /// `None` si aún no hay paquete listo (reintentar en breve).
         pub fn read_block(&mut self) -> Result<Option<(Vec<f32>, usize, u32)>, String> {
-            // SAFETY: el par GetBuffer/ReleaseBuffer cubre solo la lectura;
-            // la copia a Vec sale antes de liberar el buffer del cliente.
-            unsafe {
-                let packets = self.capture.GetNextPacketSize().map_err(|e| format!("GetNextPacketSize: {e}"))?;
-                if packets == 0 {
-                    return Ok(None);
-                }
-                let (mut data, mut frames, mut flags, mut _pos, mut _qpc) =
-                    (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64, 0u64);
-                self.capture
-                    .GetBuffer(&mut data, &mut frames, &mut flags, Some(&mut _pos), Some(&mut _qpc))
-                    .map_err(|e| format!("GetBuffer: {e}"))?;
-                let silent = flags & 0x2 != 0; // AUDCLNT_BUFFERFLAGS_SILENT
-                let count = frames as usize * self.channels;
-                let samples: Vec<f32> = if silent {
-                    vec![0.0; count]
-                } else if self.float && self.bits == 64 {
-                    std::slice::from_raw_parts(data as *const f64, count)
-                        .iter()
-                        .map(|&s| s as f32)
-                        .collect()
-                } else if self.float {
-                    std::slice::from_raw_parts(data as *const f32, count).to_vec()
-                } else if self.bits == 24 {
-                    std::slice::from_raw_parts(data, count * 3)
-                        .chunks_exact(3)
-                        .map(|c| {
-                            let mut v = c[0] as i32 | (c[1] as i32) << 8 | (c[2] as i32) << 16;
-                            if v & 0x80_0000 != 0 {
-                                v -= 0x100_0000;
-                            }
-                            v as f32 / 8_388_608.0
-                        })
-                        .collect()
-                } else {
-                    std::slice::from_raw_parts(data as *const i16, count)
-                        .iter()
-                        .map(|&s| s as f32 / 32768.0)
-                        .collect()
-                };
-                let _ = self.capture.ReleaseBuffer(frames);
-                Ok(Some((samples, self.channels, self.rate)))
+            self.capture
+                .read_from_device_to_deque(&mut self.queue)
+                .map_err(|e| e.to_string())?;
+            if self.queue.is_empty() {
+                return Ok(None);
             }
+            let frames = (self.queue.len() / 8).min(1024);
+            let mut samples = Vec::with_capacity(frames * 2);
+            for _ in 0..frames * 2 {
+                let mut bytes = [0u8; 4];
+                for byte in &mut bytes {
+                    *byte = self.queue.pop_front().unwrap_or(0);
+                }
+                samples.push(f32::from_le_bytes(bytes));
+            }
+            Ok(Some((samples, 2, 48_000)))
+        }
+    }
+
+    impl Drop for WasapiCapture {
+        fn drop(&mut self) {
+            let _ = self.client.stop_stream();
         }
     }
 }
+
 
 /// Ventana con Graphics Capture (solo Windows): enumeración de ventanas
 /// top-level y captura por `Direct3D11CaptureFramePool`, reutilizando la
