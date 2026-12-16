@@ -79,6 +79,9 @@ pub mod vt;
 pub mod vt;
 #[cfg(target_os = "macos")]
 pub mod web;
+#[cfg(windows)]
+#[path = "web_windows.rs"]
+pub mod web;
 
 #[cfg(target_os = "macos")]
 use std::cell::Cell;
