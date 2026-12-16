@@ -75,9 +75,7 @@ unsafe impl Send for MfEncoder {}
 
 impl MfEncoder {
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32, keyframe_sec: u32, hevc: bool) -> Res<Self> {
-        if hevc {
-            return Err("Media Foundation HEVC encoder not wired yet (H.264 only)".to_string());
-        }
+        let output_subtype = if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
         startup();
         // SAFETY: creación del MFT del encoder H.264 del sistema y desbloqueo
         // asíncrono (sin MF_TRANSFORM_ASYNC_UNLOCK no acepta ProcessInput).
@@ -86,7 +84,7 @@ impl MfEncoder {
             // Activación vía MFEnumEx (como los ejemplos oficiales): devuelve
             // un transform inicializado por la propia MF, no un CoCreate a secas.
             let input_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-            let output_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+            let output_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: output_subtype };
             let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count: u32 = 0;
             MFTEnumEx(
@@ -99,7 +97,7 @@ impl MfEncoder {
             )
             .map_err(|e| format!("MFTEnumEx video encoder: {e}"))?;
             if activates.is_null() || count == 0 {
-                return Err("MFTEnumEx: no H.264 encoder MFT found".to_string());
+                return Err("MFTEnumEx: no video encoder MFT found for the requested codec".to_string());
             }
             let activate = unsafe { (*activates).clone() }.ok_or("MFTEnumEx: null IMFActivate")?;
             windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const core::ffi::c_void));
@@ -132,7 +130,7 @@ impl MfEncoder {
             // exige (MF_E_INVALIDTYPE al fijarlo).
             let output = transform.GetOutputAvailableType(0, 0).map_err(|e| format!("GetOutputAvailableType: {e}"))?;
             output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| format!("output major: {e}"))?;
-            output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| format!("output subtype: {e}"))?;
+            output.SetGUID(&MF_MT_SUBTYPE, &output_subtype).map_err(|e| format!("output subtype: {e}"))?;
             output.SetUINT64(&MF_MT_FRAME_SIZE, pack64(width, height)).map_err(|e| format!("output frame size: {e}"))?;
             output.SetUINT64(&MF_MT_FRAME_RATE, pack64(fps.max(1), 1)).map_err(|e| format!("output frame rate: {e}"))?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.max(100).saturating_mul(1000)).map_err(|e| format!("output bitrate: {e}"))?;

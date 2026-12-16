@@ -49,6 +49,10 @@ Test runner: cargo test (macOS); cargo check --target x86_64-pc-windows-msvc.
   - Chat destacado: tarjeta con nombre coloreado y texto envuelto (superchat: fondo y texto del autor), colocada como en macOS (abajo-izquierda en horizontal, centrada en vertical) y con `chat_rect` para el botón de ocultar de la UI. Feed: últimos mensajes que caben apilados desde abajo, color de nombre o de la fuente. Alertas: tarjeta centrada nombre/título/texto si el estilo muestra el evento.
   - AAC a 44,1 kHz: el MFT emite paquetes de 512 muestras (a 48 kHz, de 1024): se acumulan por duración hasta un paquete de 1024 y se remuestrea 48k→44,1k en la alimentación. Deriva residual 88 ms (priming MF vs AudioToolbox; el test tolera 60) — defecto conocido acotado.
   - Suite en Windows tras la unidad: 248 passed, 2 failed, 7 ignored. Fallos: multitrack (espera HEVC real en pista 2) y el reloj AAC arriba. El test de UI del chat (X sobre el mensaje) ya pasa con el `chat_rect` del stub.
+- T10: HEVC real con Media Foundation. Linked S1. Status: done (decode del MP4 pendiente de depurar).
+  - `vt_windows` elige encoder/subtípo por códec (CMSHEVCEncoderMFT vía MFTEnumEx filtrado NV12→HEVC, mismo patrón que H.264). El engine convierte Annex B HEVC a HVCC construyendo el `hvcC` desde VPS/SPS/PPS (perfil/nivel/chroma parseados del SPS con lector de bits Exp-Golomb; ojo: el campo de restricciones son 6 bytes, no 8).
+  - Verificado: `--selftest --hevc` en Windows codifica y graba un MP4 con `hvc1/hvcC` (sin `avc1`), el test `multitrack_end_to_end` pasa en Windows (suite: 249 passed, 1 failed — solo el reloj AAC 44,1k).
+  - Defecto abierto: ffmpeg rechaza el extradata al decodificar ese MP4 («Invalid NAL unit size in extradata») aunque el `hvcC` parsea exacto (arrays VPS/SPS/PPS bien delimitados). Sospecha: algún campo del SPS del encoder MF o del `hvcC` (avgFrameRate/parallelism) que ffmpeg valida más estricto; a depurar con un dump de SPS completo o comparando con un hvcC de VideoToolbox.
 
 ## Log
 

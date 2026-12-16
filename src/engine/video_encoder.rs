@@ -737,13 +737,7 @@ impl VideoEncoder {
         sink: PacketSink,
         keyframes: Arc<KeyframeClock>,
     ) -> Result<Self> {
-        // HEVC en Windows aún no está cableado: se codifica H.264 y se avisa.
-        // Es seguro porque el paquete de secuencia se autodescribe (avcC) y
-        // el recorder/destinos deciden el códec por el paquete, no por la config.
-        if cfg.kind.is_hevc() {
-            log::warn!("HEVC pedido pero aún no disponible en Windows: se codifica H.264 (Media Foundation)");
-        }
-        let encoder = platform::vt::MfEncoder::new(cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.max(100), cfg.keyframe_sec, false)
+        let encoder = platform::vt::MfEncoder::new(cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.max(100), cfg.keyframe_sec, cfg.kind.is_hevc())
             .map_err(|e| anyhow::anyhow!(e))?;
         Ok(Self {
             cfg: cfg.clone(),
@@ -838,38 +832,54 @@ impl VideoEncoder {
     }
 
     /// Convierte una muestra Annex B de Media Foundation en paquetes FLV
-    /// (AVCC), igual que `on_output` con las muestras de VideoToolbox:
-    /// SPS/PPS de un keyframe forman el `avcC` y solo viajan los NAL de
-    /// slice (1 = no-IDR, 5 = IDR) con prefijo de longitud.
+    /// (AVCC/HVCC), igual que `on_output` con las muestras de VideoToolbox:
+    /// SPS/PPS (y VPS en HEVC) de un keyframe forman el registro de
+    /// configuración y solo viajan los NAL de slice.
     #[cfg(windows)]
     fn emit_annexb(&self, annexb: &[u8], pts_ms: i64) {
-        let nals = split_annexb(annexb);
-        let sps = nals.iter().find(|(t, _)| *t == 7).map(|(_, n)| *n);
-        let pps = nals.iter().find(|(t, _)| *t == 8).map(|(_, n)| *n);
-        let keyframe = nals.iter().any(|(t, _)| *t == 5);
+        let hevc = self.cfg.kind.is_hevc();
+        let nals = split_annexb(annexb, hevc);
+        let find = |kind: u8| nals.iter().find(|(t, _)| *t == kind).map(|(_, n)| *n);
+        let keyframe = if hevc {
+            nals.iter().any(|(t, _)| matches!(t, 16 | 17 | 19 | 20 | 21))
+        } else {
+            nals.iter().any(|(t, _)| *t == 5)
+        };
         let ts_ms = pts_ms.max(0) as u32;
-        if keyframe
-            && let (Some(sps), Some(pps)) = (sps, pps)
-            && sps.len() >= 4
-        {
-            let mut config = Vec::with_capacity(7 + 2 + sps.len() + 2 + pps.len());
-            config.extend_from_slice(&[0x01, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
-            config.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-            config.extend_from_slice(sps);
-            config.push(1);
-            config.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-            config.extend_from_slice(pps);
-            let mut last = self.last_config.lock();
-            if *last != config {
-                let mut header = flv::video_sequence_header_track(&config, false, self.track);
-                header.ts_ms = ts_ms;
-                (self.sink)(header);
-                *last = config;
+        if keyframe {
+            let config = if hevc {
+                match (find(32), find(33), find(34)) {
+                    (Some(vps), Some(sps), Some(pps)) => build_hvcc(vps, sps, pps),
+                    _ => None,
+                }
+            } else if let (Some(sps), Some(pps)) = (find(7), find(8)) {
+                (sps.len() >= 4).then(|| {
+                    let mut config = Vec::with_capacity(7 + 2 + sps.len() + 2 + pps.len());
+                    config.extend_from_slice(&[0x01, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+                    config.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+                    config.extend_from_slice(sps);
+                    config.push(1);
+                    config.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+                    config.extend_from_slice(pps);
+                    config
+                })
+            } else {
+                None
+            };
+            if let Some(config) = config {
+                let mut last = self.last_config.lock();
+                if *last != config {
+                    let mut header = flv::video_sequence_header_track(&config, hevc, self.track);
+                    header.ts_ms = ts_ms;
+                    (self.sink)(header);
+                    *last = config;
+                }
             }
         }
         let mut payload = Vec::with_capacity(annexb.len() + 8 * nals.len());
         for (kind, nal) in &nals {
-            if *kind == 1 || *kind == 5 {
+            let is_slice = if hevc { *kind <= 21 } else { *kind == 1 || *kind == 5 };
+            if is_slice {
                 payload.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                 payload.extend_from_slice(nal);
             }
@@ -878,7 +888,7 @@ impl VideoEncoder {
             return;
         }
         let len = payload.len();
-        if let Some(packet) = flv::video_frame_track(len, keyframe, ts_ms, 0, false, self.track, |body| {
+        if let Some(packet) = flv::video_frame_track(len, keyframe, ts_ms, 0, hevc, self.track, |body| {
             body.extend_from_slice(&payload);
             true
         }) {
@@ -889,8 +899,9 @@ impl VideoEncoder {
 }
 
 /// Trocea Annex B en `(tipo, bytes sin start code)` por `00 00 01`/`00 00 00 01`.
+/// El tipo es de 5 bits en H.264 y de 6 bits (primeros dos bytes) en HEVC.
 #[cfg(windows)]
-fn split_annexb(data: &[u8]) -> Vec<(u8, &[u8])> {
+fn split_annexb(data: &[u8], hevc: bool) -> Vec<(u8, &[u8])> {
     let mut starts: Vec<(usize, usize)> = Vec::new(); // (inicio datos, inicio start code)
     let mut i = 0;
     while i + 2 < data.len() {
@@ -910,9 +921,125 @@ fn split_annexb(data: &[u8]) -> Vec<(u8, &[u8])> {
         .filter_map(|(index, &(from, _))| {
             let to = starts.get(index + 1).map(|&(_, code)| code).unwrap_or(data.len());
             let nal = &data[from..to];
-            (!nal.is_empty()).then(|| (nal[0] & 0x1F, nal))
+            let kind = if hevc {
+                if nal.len() < 2 {
+                    return None;
+                }
+                (nal[0] >> 1) & 0x3F
+            } else {
+                if nal.is_empty() {
+                    return None;
+                }
+                nal[0] & 0x1F
+            };
+            (!nal.is_empty()).then(|| (kind, nal))
         })
         .collect()
+}
+
+/// Lector de bits sobre el RBSP (sin bytes de prevención de emulación).
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl BitReader<'_> {
+    fn read(&mut self, n: usize) -> u32 {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let byte = self.data.get(self.pos / 8).copied().unwrap_or(0);
+            let bit = (byte >> (7 - (self.pos % 8))) & 1;
+            value = (value << 1) | bit as u32;
+            self.pos += 1;
+        }
+        value
+    }
+
+    fn ue(&mut self) -> u32 {
+        let mut zeros = 0usize;
+        while self.read(1) == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                break;
+            }
+        }
+        if zeros == 0 {
+            return 0;
+        }
+        (1u32 << zeros) - 1 + self.read(zeros)
+    }
+}
+
+/// Construye el HEVCDecoderConfigurationRecord desde VPS/SPS/PPS: perfil y
+/// nivel salen del SPS (profile_tier_level) y el chroma del parseo Exp-Golomb.
+/// Devuelve `None` si el SPS no se puede leer (los slices siguen sin par).
+#[cfg(windows)]
+fn build_hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    if sps.len() < 4 {
+        return None;
+    }
+    // RBSP sin prevención de emulación, tras el header de 2 bytes.
+    let mut rbsp = Vec::with_capacity(sps.len());
+    let mut i = 2;
+    while i < sps.len() {
+        if i + 2 < sps.len() && sps[i] == 0 && sps[i + 1] == 0 && sps[i + 2] == 3 {
+            rbsp.extend_from_slice(&sps[i..i + 2]);
+            i += 3;
+        } else {
+            rbsp.push(sps[i]);
+            i += 1;
+        }
+    }
+    let mut br = BitReader { data: &rbsp, pos: 0 };
+    let _vps_id = br.read(4);
+    let max_sub_layers = br.read(3) as usize;
+    let _nesting = br.read(1);
+    let profile_space = br.read(2);
+    let tier = br.read(1);
+    let profile_idc = br.read(5);
+    let compat = br.read(32);
+    let constraint = ((br.read(16) as u64) << 32) | br.read(32) as u64;
+    let level_idc = br.read(8);
+    // profile_tier_level: banderas por subcapa, zerocillos y campos condicionales.
+    let mut present: Vec<(u32, u32)> = Vec::new();
+    for _ in 0..max_sub_layers {
+        present.push((br.read(1), br.read(1)));
+    }
+    for _ in 0..max_sub_layers {
+        br.read(2);
+    }
+    for &(profile_present, level_present) in &present {
+        if profile_present == 1 {
+            br.read(2 + 1 + 5 + 32 + 48);
+        }
+        if level_present == 1 {
+            br.read(8);
+        }
+    }
+    let _sps_id = br.ue();
+    let chroma_format_idc = br.ue();
+    let mut config = Vec::with_capacity(23 + vps.len() + sps.len() + pps.len() + 9);
+    config.push(1);
+    config.push(((profile_space << 6) | (tier << 5) | profile_idc) as u8);
+    config.extend_from_slice(&compat.to_be_bytes());
+    for shift in [40, 32, 24, 16, 8, 0] {
+        config.push((constraint >> shift) as u8);
+    }
+    config.push(level_idc as u8);
+    config.extend_from_slice(&[0xF0, 0x00]); // min_spatial_segmentation_idc = 0
+    config.push(0xFC | 2); // parallelismType = 2 (slices independientes)
+    config.push(0xFC | (chroma_format_idc & 3) as u8);
+    config.push(0xF8); // bitDepthLumaMinus8 = 0
+    config.push(0xF8); // bitDepthChromaMinus8 = 0
+    config.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate = 0 (desconocido)
+    config.push(3); // numOfArrays: VPS, SPS, PPS
+    for (kind, nal) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
+        config.push(0x80 | kind);
+        config.extend_from_slice(&1u16.to_be_bytes());
+        config.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        config.extend_from_slice(nal);
+    }
+    Some(config)
 }
 
 
